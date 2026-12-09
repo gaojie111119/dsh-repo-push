@@ -514,6 +514,12 @@ test('pruneRemote: squash 合并按内容包含通过', async () => {
   assert.equal(result.mergeMethod, 'content')
 })
 
+test('repo_push: 注册参数包含 prune 与 base', () => {
+  const tool = captureTool({})
+  assert.equal(tool.parameters.properties.prune.type, 'boolean')
+  assert.equal(tool.parameters.properties.base.type, 'string')
+})
+
 test('repo_push: prune 与提交/推送参数冲突时 invalid-args，不跑 git', async () => {
   const tool = captureTool({})
   for (const args of [
