@@ -132,6 +132,7 @@ repo_push({ repo: "notes", paths: ["daily/2026-11-04.md"], message: "..." })    
 repo_push({ repo: ".", paths: ["x.md"], message: "...", push: false })              # 只提交
 repo_push({ repo: ".", remote: "github" })                                         # 当前分支推到另一个远端
 repo_push({ repo: ".", remote: "github", mirror: true })                           # 镜像全部分支与标签
+repo_push({ repo: ".", prune: true })                                               # MR 合并后校验：远端分支已删且已合入 main
 ```
 
 `remote` 从配置的 `remotes` 里选一个（默认取配置的 `remote`）；`mirror` 切换成下文的全部分支/标签推送。
@@ -159,7 +160,7 @@ repo_push({ repo: ".", remote: "github", mirror: true })                        
 ```
 
 `action`：`committed-and-pushed` / `pushed` / `committed` / `nothing-to-do` / `sync-failed` /
-`commit-failed-sync` / `push-failed` / `commit-failed-push` / `mirrored` / `failed`。
+`commit-failed-sync` / `push-failed` / `commit-failed-push` / `mirrored` / `prune-verified` / `failed`。
 
 ### 推送前先与远端对齐
 
@@ -194,6 +195,31 @@ git 做不到的收窄。成功时结果带 `action: "mirrored"`、被推的 `re
 
 `remote` 必须在 `remotes` 里，否则在跑任何命令之前就返回 `invalid-args`；远端本身仍需在仓库里存在。
 
+### 合并后校验（prune）
+
+MR 合并后、移除工作树之前，用 `prune: true` 做一次门禁：
+
+```
+repo_push({ repo: "<工作树路径>", prune: true })
+repo_push({ repo: "<工作树路径>", prune: true, base: "release/1.0" })   # 集成分支不是 main 时
+```
+
+它只做校验，不提交、不推送、不改工作树，也不删本地分支：
+
+1. `git fetch --prune --no-tags <remote> +refs/heads/*:refs/remotes/<remote>/*`，把远端已删除的分支从本地跟踪引用里清掉；
+2. 确认 `<remote>/<branch>` 已不存在（服务端 MR 合并后删源分支）；
+3. 确认当前分支已合入 `<remote>/<base>`（默认 `main`）：
+   - merge commit / fast-forward：祖先关系；
+   - rebase / cherry-pick：补丁等价；
+   - squash：分支改过的路径在 base 上内容一致（较保守，base 合并后又改过同一文件会判失败，此时人工确认）。
+
+成功返回 `action: "prune-verified"`、`merged: true`、`remoteBranchRemoved: true` 与 `mergeMethod`
+（`ancestor` / `patch-equivalent` / `content`）。只有这时才继续 `task-worktree.py remove` 和
+`git branch -D`。
+
+与 mirror 一样，prune 拒绝互相矛盾的入参：`paths`、`message`、`branch`、`mirror`、`push: true`
+都返回 `invalid-args`；它不消费 `allowPush`，`allowPush: false` 时也能校验。
+
 ### 失败码
 
 | code | 含义 / 下一步 |
@@ -205,14 +231,18 @@ git 做不到的收窄。成功时结果带 `action: "mirrored"`、被推的 `re
 | `not-a-repo` / `detached-head` | 不是 git 工作区，或 HEAD 处于游离状态。 |
 | `path-not-matched` | `paths` 里有工作区中不存在的路径。 |
 | `timeout` | 超过 `timeoutMs`；查网络或推送体积。 |
-| `invalid-args` / `invalid-config` | 调用或插件配置有误，**没有执行任何命令**；镜像模式下的提交/分支参数冲突也归这里。 |
+| `remote-branch-exists` | prune 时远端仍能查到该分支：MR 未合并，或服务端没删源分支；不要移除工作树。 |
+| `base-not-found` | prune 时找不到 `<remote>/<base>`；确认 `base`（默认 `main`）或先 fetch。 |
+| `branch-not-merged` | prune 时远端分支已删，但当前分支的提交/内容不在 base 上；不要移除工作树，先确认 MR。 |
+| `invalid-args` / `invalid-config` | 调用或插件配置有误，**没有执行任何命令**；镜像模式下的提交/分支参数冲突、prune 模式下的提交/推送参数冲突也归这里。 |
 
 ## 安全模型
 
 - 工具**刻意**在宿主进程执行 git——这才是绕开管道限制的关键。白名单是权限边界：白名单内的仓库，
   agent 可以推任意内容。
 - 只执行 `add -- <paths>` / `commit -F - -- <paths>` / `push <remote> <branch>`；镜像模式额外只执行
-  `push <remote> --all` / `--tags`。无 force push、无 remote 改写、无任意 shell。
+  `push <remote> --all` / `--tags`；prune 模式只执行 `fetch --prune` 与 `show-ref` / `rev-parse` /
+  `merge-base` / `cherry` / `diff` / `rev-list` 这类只读校验。无 force push、无 remote 改写、无任意 shell。
 - 远端名是第二道白名单：`remote` 必须是 `remotes` 之一，且名字只能匹配 `^[A-Za-z0-9._-]+$`，
   所以无法通过 `remote` 参数夹带 git 选项。
 - 用的是当前用户凭据（`~/.ssh` 或凭据助手）；agent 密钥应无口令，宿主里无法交互输入。

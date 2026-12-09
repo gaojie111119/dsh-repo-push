@@ -141,6 +141,7 @@ repo_push({ repo: "notes", paths: ["daily/2026-11-04.md"], message: "..." })    
 repo_push({ repo: ".", paths: ["x.md"], message: "...", push: false })                 # commit only
 repo_push({ repo: ".", remote: "github" })                                            # push the current branch to another remote
 repo_push({ repo: ".", remote: "github", mirror: true })                              # mirror every branch and tag
+repo_push({ repo: ".", prune: true })                                                 # after MR merge: branch removed and merged into main
 ```
 
 `remote` picks one of the configured `remotes` (default: the configured `remote`); `mirror` switches to the
@@ -168,7 +169,7 @@ Returns:
 ```
 
 `action` is one of `committed-and-pushed`, `pushed`, `committed`, `nothing-to-do`, `sync-failed`,
-`commit-failed-sync`, `push-failed`, `commit-failed-push`, `mirrored`, `failed`.
+`commit-failed-sync`, `push-failed`, `commit-failed-push`, `mirrored`, `prune-verified`, `failed`.
 
 ### Staying in sync before pushing
 
@@ -207,6 +208,34 @@ honoring a branch argument would imply a narrowing git cannot perform. On succes
 `remote` must be listed in `remotes`; a name outside that list returns `invalid-args` before anything
 runs. The remote itself still has to exist in the repository.
 
+### Verifying a merged branch before cleanup (prune)
+
+After an MR is merged, and before removing its worktree, make `prune: true` a gate:
+
+```
+repo_push({ repo: "<worktree>", prune: true })
+repo_push({ repo: "<worktree>", prune: true, base: "release/1.0" })   # when the integration branch is not main
+```
+
+It only verifies: it does not commit, push, modify the worktree, or delete the local branch.
+
+1. `git fetch --prune --no-tags <remote> +refs/heads/*:refs/remotes/<remote>/*` — drop remote-tracking refs whose
+   branch was deleted on the server;
+2. confirm `<remote>/<branch>` is gone (the MR deleted its source branch);
+3. confirm the current branch is in `<remote>/<base>` (default `main`):
+   - merge commit / fast-forward: ancestry;
+   - rebase / cherry-pick: patch equivalence;
+   - squash: the files changed by the branch have identical content on base (conservative — if base changed one of
+     those files again after the merge, it fails; confirm by hand).
+
+On success the result has `action: "prune-verified"`, `merged: true`, `remoteBranchRemoved: true` and
+`mergeMethod` (`ancestor` / `patch-equivalent` / `content`). Only then continue with
+`task-worktree.py remove` and `git branch -D`.
+
+Like mirror mode, prune rejects contradictory arguments: `paths`, `message`, `branch`, `mirror` and
+`push: true` return `invalid-args`. It does not consume `allowPush`, so it still works with
+`allowPush: false`.
+
 ### Failure codes
 
 | Code | Meaning / next step |
@@ -218,14 +247,19 @@ runs. The remote itself still has to exist in the repository.
 | `not-a-repo` / `detached-head` | Path is not a git work tree, or HEAD is detached. |
 | `path-not-matched` | A `paths` entry does not exist in the work tree. |
 | `timeout` | `timeoutMs` elapsed; check network or push size. |
-| `invalid-args` / `invalid-config` | Call or plugin configuration is wrong; nothing was executed. Mirror mode also rejects commit/branch arguments here. |
+| `remote-branch-exists` | prune found the branch on the remote: the MR is not merged, or the server kept the source branch. Do not remove the worktree. |
+| `base-not-found` | prune cannot find `<remote>/<base>`; check `base` (default `main`) or fetch first. |
+| `branch-not-merged` | prune found the remote branch gone, but the current branch's commits/content are not on base. Do not remove the worktree; check the MR. |
+| `invalid-args` / `invalid-config` | Call or plugin configuration is wrong; nothing was executed. Mirror mode also rejects commit/branch arguments here, as does prune mode for commit/push arguments. |
 
 ## Security model
 
 - The tool runs git in the host process **by design** — that is what escapes the pipe restriction. Treat the
   allowlist as a privilege boundary: an agent can push any content to an allowlisted repository.
 - Only `git add -- <paths>`, `git commit -F - -- <paths>`, `git push <remote> <branch>` and — in mirror mode —
-  `git push <remote> --all` / `--tags` are executed. No force push, no remote rewriting, no arbitrary shell.
+  `git push <remote> --all` / `--tags` are executed. Prune mode only runs `fetch --prune` plus read-only
+  checks (`show-ref`, `rev-parse`, `merge-base`, `cherry`, `diff`, `rev-list`). No force push, no remote
+  rewriting, no arbitrary shell.
 - Remote names are a second allowlist: `remote` must be one of `remotes`, and every name must match
   `^[A-Za-z0-9._-]+$`, so a call cannot smuggle extra git options through the remote argument.
 - Credentials are the current user's (`~/.ssh` or a credential helper); the agent key should be passphrase-less,

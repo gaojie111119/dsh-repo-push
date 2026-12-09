@@ -9,8 +9,9 @@ plugin is the escape hatch, deliberately.
 
 Consequences you should know before installing it:
 
-- It spawns `git` (`fetch`, `add`, `commit`, `merge`, `rebase`, `push`) as child processes of
-  the host, with the host user's credentials.
+- It spawns `git` (`fetch`, `add`, `commit`, `merge`, `rebase`, `push`, plus read-only ref checks such as
+  `show-ref`, `rev-parse`, `merge-base`, `cherry`, `diff` and `rev-list`) as child processes of the host,
+  with the host user's credentials.
 - It reads and writes files inside the repositories you allowlist.
 - It reaches the network through git (SSH or HTTPS), using the host user's ssh keys or
   credential helper.

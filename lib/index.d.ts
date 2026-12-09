@@ -44,6 +44,14 @@ export interface RepoPushArgs {
   remote?: string
   /** Push every branch and tag (`--all`, then `--tags`) instead of committing and pushing one branch. Default `false`. */
   mirror?: boolean
+  /**
+   * Verify-only mode: `git fetch --prune`, then confirm the current branch is gone from the remote and is
+   * merged into `base` (default `main`). Does not commit, push, or touch the worktree. Use after an MR merge
+   * and before removing the task worktree. Default `false`.
+   */
+  prune?: boolean
+  /** Integration branch compared in prune mode. Default `main`; rejected outside prune mode. */
+  base?: string
 }
 
 /** Terminal state of one `repo_push` call. */
@@ -57,6 +65,7 @@ export type RepoPushAction =
   | 'push-failed'
   | 'commit-failed-push'
   | 'mirrored'
+  | 'prune-verified'
   | 'failed'
 
 /** Stable failure codes returned in `code`. */
@@ -72,6 +81,9 @@ export type RepoPushFailureCode =
   | 'timeout'
   | 'spawn-failed'
   | 'git-failed'
+  | 'remote-branch-exists'
+  | 'base-not-found'
+  | 'branch-not-merged'
   | 'invalid-args'
   | 'invalid-config'
 
@@ -81,12 +93,20 @@ export interface RepoPushResult {
   action: RepoPushAction
   repo: string
   branch: string
-  /** Remote that was pushed to; set for mirror results. */
+  /** Remote that was pushed to; set for mirror and prune results. */
   remote?: string
+  /** Integration branch checked in prune mode (default `main`). */
+  base?: string
   /** HEAD after the call; empty when nothing was committed. */
   commit: string
   pushed: boolean
   upToDate: boolean
+  /** Prune result: the branch is merged into `base`. */
+  merged?: boolean
+  /** Prune result: the remote branch no longer exists after `fetch --prune`. */
+  remoteBranchRemoved?: boolean
+  /** Prune result: how the merge was proven. */
+  mergeMethod?: 'ancestor' | 'patch-equivalent' | 'content'
   code: RepoPushFailureCode | (string & {})
   detail: string
   /** Tail of the git output, for diagnosis. */

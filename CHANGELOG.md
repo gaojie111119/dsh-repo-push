@@ -4,6 +4,26 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-12-09
+
+### Added
+
+- `repo_push({ prune: true })`: verify-only mode for the window between an MR merge and removing the task
+  worktree. It runs `git fetch --prune --no-tags <remote> +refs/heads/*:refs/remotes/<remote>/*`, confirms the
+  current branch's remote-tracking ref is gone, then confirms the branch is in `<remote>/<base>` (default
+  `main`). Merge detection tries ancestry (merge commit / fast-forward), patch equivalence (rebase /
+  cherry-pick) and, for squash merges, content equality on the paths the branch changed. Successful results use
+  `action: "prune-verified"` with `merged`, `remoteBranchRemoved` and `mergeMethod`.
+- `base` argument for prune (default `main`); rejected outside prune mode.
+
+### Changed
+
+- Prune mode does not commit, push, change the worktree or delete local branches. `paths`, `message`,
+  `branch`, `mirror` and `push: true` are rejected with `invalid-args` before any git command runs.
+  `allowPush: false` does not block prune, because it never pushes.
+- New failure codes `remote-branch-exists`, `base-not-found` and `branch-not-merged` make the gate's
+  outcome explicit; fetch failures keep the usual `auth` / `network` / `timeout` classification.
+
 ## [0.3.0] — 2026-11-23
 
 ### Added

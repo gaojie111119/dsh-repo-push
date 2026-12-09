@@ -19,6 +19,7 @@ import {
 } from '../lib/config.js'
 import { classifyFailure, describeFailure, gitEnv } from '../lib/git.js'
 import { apply } from '../lib/index.js'
+import { pruneRemote, resolveBase, validatePruneArgs } from '../lib/prune.js'
 import { assertMirrorArgs, mirrorPush, pushBranch, synchronize } from '../lib/push.js'
 
 const cases = []
@@ -379,6 +380,156 @@ test('repo_push: mirror 需要 allowPush=true', async () => {
   const result = await tool.execute({ repo: 'x', mirror: true }, {})
   assert.equal(result.code, 'invalid-args')
   assert.match(result.detail, /allowPush/)
+})
+
+test('resolveBase: 默认 main，只接受安全的分支名', () => {
+  assert.equal(resolveBase(undefined), 'main')
+  assert.equal(resolveBase(' main '), 'main')
+  assert.equal(resolveBase('release/1.0'), 'release/1.0')
+  assert.throws(() => resolveBase('-x'), /不是合法的分支名/)
+  assert.throws(() => resolveBase('a..b'), /不是合法的分支名/)
+  assert.throws(() => resolveBase('a b'), /不是合法的分支名/)
+  assert.throws(() => resolveBase(1), /必须是字符串/)
+})
+
+test('validatePruneArgs: 拒绝提交/推送/镜像/换分支，保留纯校验', () => {
+  assert.doesNotThrow(() => validatePruneArgs({}))
+  assert.doesNotThrow(() => validatePruneArgs({ push: false, paths: [], message: '  ' }))
+  assert.throws(() => validatePruneArgs({ paths: ['a.md'] }), /paths/)
+  assert.throws(() => validatePruneArgs({ message: 'docs: x' }), /message/)
+  assert.throws(() => validatePruneArgs({ mirror: true }), /mirror/)
+  assert.throws(() => validatePruneArgs({ branch: 'main' }), /branch/)
+  assert.throws(() => validatePruneArgs({ push: true }), /push=true/)
+})
+
+const pruneArgs = { remote: 'origin', base: 'main', gitOptions: {} }
+const pruneFetch = 'fetch --prune --no-tags origin +refs/heads/*:refs/remotes/origin/*'
+const pruneShowRef = 'show-ref --verify --quiet refs/remotes/origin/fix/task'
+const pruneBaseCheck = 'rev-parse --verify --quiet refs/remotes/origin/main'
+const pruneAncestor = 'merge-base --is-ancestor refs/heads/fix/task refs/remotes/origin/main'
+const pruneCherry = 'cherry refs/remotes/origin/main refs/heads/fix/task'
+const pruneMergeBase = 'merge-base refs/remotes/origin/main refs/heads/fix/task'
+const pruneChanged = 'diff --name-only --no-renames -z mb refs/heads/fix/task'
+const pruneSame = 'diff --quiet refs/remotes/origin/main refs/heads/fix/task -- a.md'
+const pruneAhead = 'rev-list --count refs/remotes/origin/main..refs/heads/fix/task'
+
+test('pruneRemote: 远端分支已删且已合并（merge commit）', async () => {
+  const { calls, run } = fakeGit({
+    [pruneFetch]: { code: 0, stdout: '', stderr: '' },
+    [pruneShowRef]: { code: 1, stdout: '', stderr: '' },
+    [pruneBaseCheck]: { code: 0, stdout: 'basesha\n', stderr: '' },
+    [pruneAncestor]: { code: 0, stdout: '', stderr: '' },
+  })
+  const result = await pruneRemote('/repo', 'fix/task', pruneArgs, run)
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'prune-verified')
+  assert.equal(result.merged, true)
+  assert.equal(result.remoteBranchRemoved, true)
+  assert.equal(result.mergeMethod, 'ancestor')
+  assert.deepEqual(calls.map((call) => call.args), [
+    ['fetch', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*'],
+    ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/fix/task'],
+    ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main'],
+    ['merge-base', '--is-ancestor', 'refs/heads/fix/task', 'refs/remotes/origin/main'],
+  ])
+})
+
+test('pruneRemote: 远端分支仍在时失败，不继续比较 base', async () => {
+  const { calls, run } = fakeGit({
+    [pruneFetch]: { code: 0, stdout: '', stderr: '' },
+    [pruneShowRef]: { code: 0, stdout: 'refsha\n', stderr: '' },
+  })
+  const result = await pruneRemote('/repo', 'fix/task', pruneArgs, run)
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'remote-branch-exists')
+  assert.equal(result.remoteBranchRemoved, false)
+  assert.equal(calls.length, 2)
+})
+
+test('pruneRemote: base 不存在时失败', async () => {
+  const { run } = fakeGit({
+    [pruneFetch]: { code: 0, stdout: '', stderr: '' },
+    [pruneShowRef]: { code: 1, stdout: '', stderr: '' },
+    [pruneBaseCheck]: { code: 128, stdout: '', stderr: 'fatal: Needed a single revision' },
+  })
+  const result = await pruneRemote('/repo', 'fix/task', pruneArgs, run)
+  assert.equal(result.code, 'base-not-found')
+})
+
+test('pruneRemote: fetch 失败时用分类码，停止后续校验', async () => {
+  const { calls, run } = fakeGit({
+    [pruneFetch]: { code: 128, stdout: '', stderr: 'Permission denied (publickey).' },
+  })
+  const result = await pruneRemote('/repo', 'fix/task', pruneArgs, run)
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'auth')
+  assert.match(result.detail, /fetch --prune/)
+  assert.equal(calls.length, 1)
+})
+
+test('pruneRemote: 未合并时失败并给出未进入 base 的提交数', async () => {
+  const { run } = fakeGit({
+    [pruneFetch]: { code: 0, stdout: '', stderr: '' },
+    [pruneShowRef]: { code: 1, stdout: '', stderr: '' },
+    [pruneBaseCheck]: { code: 0, stdout: 'basesha\n', stderr: '' },
+    [pruneAncestor]: { code: 1, stdout: '', stderr: '' },
+    [pruneCherry]: { code: 0, stdout: '+ deadbeef\n', stderr: '' },
+    [pruneMergeBase]: { code: 0, stdout: 'mb\n', stderr: '' },
+    [pruneChanged]: { code: 0, stdout: 'a.md\0', stderr: '' },
+    [pruneSame]: { code: 1, stdout: '', stderr: '' },
+    [pruneAhead]: { code: 0, stdout: '2\n', stderr: '' },
+  })
+  const result = await pruneRemote('/repo', 'fix/task', pruneArgs, run)
+  assert.equal(result.code, 'branch-not-merged')
+  assert.match(result.detail, /2 个提交/)
+})
+
+test('pruneRemote: 补丁等价（rebase / cherry-pick）也算已合并', async () => {
+  const { calls, run } = fakeGit({
+    [pruneFetch]: { code: 0, stdout: '', stderr: '' },
+    [pruneShowRef]: { code: 1, stdout: '', stderr: '' },
+    [pruneBaseCheck]: { code: 0, stdout: 'basesha\n', stderr: '' },
+    [pruneAncestor]: { code: 1, stdout: '', stderr: '' },
+    [pruneCherry]: { code: 0, stdout: '- deadbeef\n- cafebabe\n', stderr: '' },
+  })
+  const result = await pruneRemote('/repo', 'fix/task', pruneArgs, run)
+  assert.equal(result.ok, true)
+  assert.equal(result.mergeMethod, 'patch-equivalent')
+  assert.equal(calls.length, 5)
+})
+
+test('pruneRemote: squash 合并按内容包含通过', async () => {
+  const { run } = fakeGit({
+    [pruneFetch]: { code: 0, stdout: '', stderr: '' },
+    [pruneShowRef]: { code: 1, stdout: '', stderr: '' },
+    [pruneBaseCheck]: { code: 0, stdout: 'basesha\n', stderr: '' },
+    [pruneAncestor]: { code: 1, stdout: '', stderr: '' },
+    [pruneCherry]: { code: 0, stdout: '+ deadbeef\n', stderr: '' },
+    [pruneMergeBase]: { code: 0, stdout: 'mb\n', stderr: '' },
+    [pruneChanged]: { code: 0, stdout: 'a.md\0', stderr: '' },
+    [pruneSame]: { code: 0, stdout: '', stderr: '' },
+  })
+  const result = await pruneRemote('/repo', 'fix/task', pruneArgs, run)
+  assert.equal(result.ok, true)
+  assert.equal(result.mergeMethod, 'content')
+})
+
+test('repo_push: prune 与提交/推送参数冲突时 invalid-args，不跑 git', async () => {
+  const tool = captureTool({})
+  for (const args of [
+    { repo: 'x', prune: true, paths: ['a.md'] },
+    { repo: 'x', prune: true, mirror: true },
+    { repo: 'x', prune: true, branch: 'main' },
+    { repo: 'x', prune: true, push: true },
+  ]) {
+    const result = await tool.execute(args, {})
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'invalid-args')
+  }
+  const nonBoolean = await tool.execute({ repo: 'x', prune: 'yes' }, {})
+  assert.equal(nonBoolean.code, 'invalid-args')
+  const baseOnly = await tool.execute({ repo: 'x', base: 'main' }, {})
+  assert.equal(baseOnly.code, 'invalid-args')
 })
 
 let failed = 0
