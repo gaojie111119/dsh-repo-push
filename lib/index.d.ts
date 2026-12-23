@@ -133,6 +133,8 @@ export interface RepoSyncArgs {
   branch?: string
   /** Prune deleted remote refs for fetch / remote actions. */
   prune?: boolean
+  /** Path to an SSH private key file for network actions (optional). */
+  sshKey?: string
 }
 
 /** Result payload of one `repo_sync` call. */

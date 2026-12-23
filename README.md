@@ -247,6 +247,7 @@ Like mirror mode, prune rejects contradictory arguments: `paths`, `message`, `br
 
 ```
 repo_sync({ action: "clone", source: "<url or local path>", dest: "repoA", branch: "main" })
+repo_sync({ action: "clone", source: "<ssh url>", dest: "repoA", branch: "ReleaseX", sshKey: "C:/keys/id_rsa" })
 repo_sync({ action: "fetch", repo: "repoA", remote: "origin", prune: true })
 repo_sync({ action: "pull", repo: "repoA", branch: "main" })
 repo_sync({ action: "ls-remote", source: "<url or path>" })
@@ -260,6 +261,11 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
 - **Clone source is not allowlisted**; `ext::` / `fd::` protocols are still rejected because they execute local
   commands. `dest` must stay inside the session workspace; a non-empty directory that is not a git repository is
   rejected.
+- **Explicit branch and SSH key**: `branch` is passed as `clone --branch`; optional `sshKey` names a private key
+  file (absolute or relative to the session workspace, must exist) and is applied through
+  `-c core.sshCommand=<ssh> -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes` to every transport action
+  (clone/fetch/pull/ls-remote/remote/submodule/archive/lfs). It accepts only a key path, never a full ssh command;
+  the key path is not written into the cloned repository's local config.
 - **Idempotent clone and Windows ssh fallback**: if `dest` is already a git repository, clone is skipped and returns
   `action: "exists"` with the HEAD summary. On Windows, host git uses native OpenSSH (`GIT_SSH` without arguments,
   `GIT_SSH_VARIANT=ssh`, clearing `GIT_SSH_COMMAND` which would override it); an ssh pipe / `ssh variant 'simple'`
@@ -314,6 +320,8 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
   commit/push. Repositories outside the whitelist are untrusted: repo hooks/local-config commands are blocked and
   executable config keys are refused. Whitelisted repos are trusted by default. Destinations of `clone`/`archive`
   must stay inside the session workspace.
+- `sshKey` is only used as the `ssh -i` key file path (must exist and be a regular file; quotes/control characters
+  are rejected) with `IdentitiesOnly=yes` and `BatchMode=yes`; it cannot inject arbitrary ssh commands.
 - Remote names are a second allowlist: `remote` must be one of `remotes`, and every name must match
   `^(?!-)[A-Za-z0-9._-]+$`, so a call cannot smuggle extra git options through the remote argument.
 - Credentials are the current user's (`~/.ssh` or a credential helper); the agent key should be passphrase-less,

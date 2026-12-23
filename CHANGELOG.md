@@ -4,6 +4,16 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] — 2026-12-23
+
+### Added
+
+- `repo_sync` now accepts an optional `sshKey` private-key path for network actions and passes it to ssh via
+  `-c core.sshCommand=<ssh> -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes`. The key file must exist and be a
+  regular file; quotes/control characters are rejected and the key path is never persisted into cloned repositories.
+  Combined with the existing explicit `branch` (`clone --branch`), this allows cloning/fetching repositories that
+  use a dedicated SSH key.
+
 ## [0.5.1] — 2026-12-23
 
 ### Added

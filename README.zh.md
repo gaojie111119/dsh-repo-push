@@ -231,6 +231,7 @@ repo_push({ repo: "<工作树路径>", prune: true, base: "release/1.0" })   # �
 
 ```
 repo_sync({ action: "clone", source: "<URL 或本地路径>", dest: "repoA", branch: "main" })
+repo_sync({ action: "clone", source: "<ssh URL>", dest: "repoA", branch: "ReleaseX", sshKey: "C:/keys/id_rsa" })
 repo_sync({ action: "fetch", repo: "repoA", remote: "origin", prune: true })
 repo_sync({ action: "pull", repo: "repoA", branch: "main" })
 repo_sync({ action: "ls-remote", source: "<URL 或路径>" })
@@ -242,6 +243,7 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
 ```
 
 - **clone 源地址不设白名单**，但仍拒绝会在本地执行命令的 `ext::` / `fd::` 协议；`dest` 必须在会话工作区内，已存在的非空目录（非 git 仓库）会被拒绝。
+- **显式指定分支与 SSH 私钥**：`branch` 会作为 `clone --branch` 检出指定分支；可选 `sshKey` 指定私钥文件路径（绝对路径或相对会话工作区，必须真实存在），通过 `-c core.sshCommand=<ssh> -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes` 传给所有传输动作（clone/fetch/pull/ls-remote/remote/submodule/archive/lfs）。该参数只接受密钥路径、不接受完整 ssh 命令；新 clone 的仓库不会把密钥路径写入本地配置。
 - **幂等 clone 与 Windows ssh 兜底**：`dest` 已是 git 仓库时跳过 clone，返回 `action: "exists"` 与 HEAD 摘要；Windows 上统一用原生 OpenSSH（`GIT_SSH` 不带参数、`GIT_SSH_VARIANT=ssh`，清掉会压过它的 `GIT_SSH_COMMAND`），遇到 ssh 管道 / `ssh variant 'simple'` 失败只切原生 OpenSSH 重试一次；退出码 0 的 `mkstemp` known_hosts 告警不算失败；`git` 不在 PATH 时按 Fork → GitHub Desktop → 常规安装位置探测客户端自带 git（只认不装）。
 - **提交/推送白名单不变**：clone 或 fetch 的非白名单仓库仍然不能通过 `repo_push` 提交或推送；clone 结果里可用 `trusted: false` 看出目标不在白名单内。
 - **不可信仓库**：不在 `repos`/`patterns`/`trustedRepos` 内的仓库按不可信内容处理：hooks 被绕过（`core.hooksPath` 指向空的临时目录），扫描本地配置中的可执行项（`core.hooksPath`、`core.sshCommand`、`credential.*`、`filter.*`、`merge.*.driver`、`diff.*.textconv`、`protocol.*.allow`、`submodule.*.update = !...` 等），发现即拒绝；默认不递归子模块；禁用 `ext::`/`fd::`。`repos`/`patterns` 内仓库默认受信，其他的要显式加入 `trustedRepos` 才受信。
@@ -275,6 +277,7 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
   `push <remote> --all` / `--tags`；prune 模式只执行 `fetch --prune` 与 `show-ref` / `rev-parse` /
   `merge-base` / `cherry` / `diff` / `rev-list` 这类只读校验。`repo_sync` 只执行上列固定传输动作。无 force push、无 remote 改写、无任意 shell。
 - `repo_sync` 放开的只是传输（clone/fetch/pull/...），**绝不授予提交/推送权限**；白名单外仓库按不可信内容处理（禁仓库 hooks/本地配置命令，含可执行项的本地配置直接拒绝），白名单内仓库默认受信。clone/archive 目标必须留在会话工作区内。
+- `sshKey` 只作为 `ssh -i` 的密钥文件路径（校验存在且为普通文件，拒绝引号/控制字符），并强制 `IdentitiesOnly=yes`、`BatchMode=yes`；不能通过它注入任意 ssh 命令。
 - 远端名是第二道白名单：`remote` 必须是 `remotes` 之一，且名字只能匹配 `^[A-Za-z0-9._-]+$`，
   （现为 `^(?!-)[A-Za-z0-9._-]+$`），
   所以无法通过 `remote` 参数夹带 git 选项。

@@ -31,8 +31,10 @@ import {
   findUnsafeConfigKey,
   isSshPipeFailure,
   parseConfigList,
+  resolveSshKey,
   runTransport,
   safeGitArgs,
+  sshCommandWithKey,
   validateRefName,
   validateSource,
 } from '../lib/transport.js'
@@ -689,6 +691,34 @@ test('validateRefName / validateSource: 挡住选项注入与 ext:: 协议', () 
   assert.throws(() => validateSource('fd::1'), /fd::/)
 })
 
+test('resolveSshKey / safeGitArgs: 显式私钥校验与 ssh 配置拼装', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-repo-push-key-'))
+  try {
+    const keyFile = path.join(dir, 'id key.pem')
+    fs.writeFileSync(keyFile, 'dummy')
+    const key = resolveSshKey(keyFile, transportExec)
+    assert.equal(key, realOrResolved(keyFile).replace(/\\/g, '/'))
+    assert.equal(resolveSshKey(undefined, transportExec), '')
+    assert.equal(resolveSshKey('  ', transportExec), '')
+    assert.throws(() => resolveSshKey(path.join(dir, 'missing'), transportExec), /不存在/)
+    assert.throws(() => resolveSshKey(dir, transportExec), /不是普通文件/)
+    assert.throws(() => resolveSshKey('bad\nkey', transportExec), /换行/)
+    assert.throws(() => resolveSshKey(123, transportExec), /必须是字符串/)
+    assert.equal(defaultSshIncludesKey(safeGitArgs(key), key), true)
+    assert.equal(defaultSshIncludesKey(safeGitArgs(), key), false)
+    assert.match(sshCommandWithKey(key), /-o IdentitiesOnly=yes -o BatchMode=yes$/)
+    assert.equal(resolveSshKey('id key.pem', { agent: { session: { header: { cwd: dir } } } }), key)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function defaultSshIncludesKey(args, key) {
+  const entry = args.find((arg) => String(arg).startsWith('core.sshCommand='))
+  if (!entry) return false
+  return entry.includes(`-i "${key}"`) && entry.includes('IdentitiesOnly=yes') && entry.includes('BatchMode=yes')
+}
+
 test('parseConfigList / findUnsafeConfigKey: 识别可执行配置项，允许普通远端配置', () => {
   const entries = parseConfigList('remote.origin.url\nhttps://x\0core.hooksPath\nC:/evil\0remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0')
   assert.equal(findUnsafeConfigKey(entries), 'core.hooksPath')
@@ -815,6 +845,96 @@ test('runTransport clone: ssh 管道/variant 失败只重试一次；mkstemp 告
   assert.equal(authCalls, 1)
   assert.equal(isSshPipeFailure({ code: 1, stderr: 'fatal: unable to fork' }), true)
   assert.equal(isSshPipeFailure({ code: 0, stderr: 'fatal: unable to fork' }), false)
+})
+
+test('runTransport clone: 显式 sshKey + branch 传递到 clone 与重试', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-repo-push-key-'))
+  try {
+    const keyFile = path.join(dir, 'id key.pem')
+    fs.writeFileSync(keyFile, 'dummy')
+    const key = resolveSshKey(keyFile, transportExec)
+    let cloneCalls = 0
+    const { calls, run } = fakeGit({
+      match(_repo, args) {
+        const cmd = args.join(' ')
+        if (cmd.includes('clone')) {
+          cloneCalls += 1
+          if (cloneCalls === 1) {
+            return { code: 128, stdout: '', stderr: "ssh variant 'simple' does not support setting port" }
+          }
+          return { code: 0, stdout: '', stderr: 'Cloning into repoKey...' }
+        }
+        if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'ReleaseX\n', stderr: '' }
+        return { code: 0, stdout: '', stderr: '' }
+      },
+    })
+    const result = await runTransport(
+      { action: 'clone', source: 'ssh://git@example.com:8014/yq1_server/earth.git', dest: 'repoKey', branch: 'ReleaseX', sshKey: keyFile },
+      transportExec,
+      transportConfig(),
+      {},
+      { runGit: run },
+    )
+    assert.equal(result.ok, true)
+    assert.equal(result.action, 'cloned')
+    assert.equal(result.branch, 'ReleaseX')
+    const clones = calls.filter((call) => call.args.includes('clone'))
+    assert.equal(clones.length, 2)
+    for (const call of clones) {
+      assert.ok(call.args.includes('--branch'))
+      assert.ok(call.args.includes('ReleaseX'))
+      assert.equal(defaultSshIncludesKey(call.args, key), true)
+      assert.deepEqual(call.args.slice(-3), ['--', 'ssh://git@example.com:8014/yq1_server/earth.git', path.join(transportWorkspace, 'repoKey')])
+    }
+    assert.deepEqual(clones[1].args, clones[0].args)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('runTransport fetch: 显式 sshKey 覆盖受信与不可信仓库的 ssh 命令', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-repo-push-key-'))
+  try {
+    const keyFile = path.join(dir, 'id key.pem')
+    fs.writeFileSync(keyFile, 'dummy')
+    const key = resolveSshKey(keyFile, transportExec)
+
+    const untrusted = repoGit()
+    const r1 = await runTransport(
+      { action: 'fetch', repo: path.join(transportWorkspace, 'repoA'), remote: 'origin', sshKey: keyFile },
+      transportExec,
+      transportConfig(),
+      {},
+      { runGit: untrusted.run },
+    )
+    assert.equal(r1.ok, true)
+    const fetch1 = untrusted.calls.find((call) => call.args.includes('fetch'))
+    assert.equal(defaultSshIncludesKey(fetch1.args, key), true)
+    assert.ok(fetch1.args.includes('--upload-pack=git-upload-pack'))
+
+    const trustedExec = { agent: { session: { header: { cwd: path.join(realTmp, 'dsh-repo-push-trusted') } } } }
+    const trustedRepo = path.join(realTmp, 'dsh-repo-push-trusted', 'repoT')
+    const trusted = fakeGit({
+      match(_repo, args) {
+        if (args.join(' ').includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${trustedRepo}\n`, stderr: '' }
+        return { code: 0, stdout: '', stderr: '' }
+      },
+    })
+    const r2 = await runTransport(
+      { action: 'fetch', repo: 'repoT', remote: 'origin', sshKey: keyFile },
+      trustedExec,
+      transportConfig(),
+      {},
+      { runGit: trusted.run },
+    )
+    assert.equal(r2.ok, true)
+    const fetch2 = trusted.calls.find((call) => call.args.includes('fetch'))
+    assert.equal(fetch2.args[0], '-c')
+    assert.equal(defaultSshIncludesKey(fetch2.args, key), true)
+    assert.equal(fetch2.args.includes('--upload-pack=git-upload-pack'), false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('runTransport clone: 目标已是 git 仓库时跳过并报告 HEAD（clone 幂等）', async () => {
@@ -990,7 +1110,7 @@ test('repo_sync: 已注册且 schema 精简；配置错误不跑 git', async () 
   const sync = tools.get('repo_sync')
   assert.ok(sync)
   assert.ok(sync.description.length < 100)
-  assert.deepEqual(Object.keys(sync.parameters.properties), ['action', 'repo', 'source', 'dest', 'remote', 'branch', 'prune'])
+  assert.deepEqual(Object.keys(sync.parameters.properties), ['action', 'repo', 'source', 'dest', 'remote', 'branch', 'prune', 'sshKey'])
   assert.ok(Array.isArray(sync.parameters.properties.action.enum))
   const result = await sync.execute({ action: 'ls-remote', source: 'https://example.com/a.git' }, transportExec)
   assert.equal(result.ok, false)
