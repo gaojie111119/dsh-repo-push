@@ -22,13 +22,14 @@ import {
   resolveRoot,
   validatePaths,
 } from '../lib/config.js'
-import { classifyFailure, describeFailure, gitEnv } from '../lib/git.js'
+import { classifyFailure, describeFailure, findFallbackGit, gitEnv, nativeSshPath } from '../lib/git.js'
 import { apply, createSyncTool } from '../lib/index.js'
 import { pruneRemote, resolveBase, validatePruneArgs } from '../lib/prune.js'
 import { assertMirrorArgs, mirrorPush, pushBranch, synchronize } from '../lib/push.js'
 import {
   createProgressTap,
   findUnsafeConfigKey,
+  isSshPipeFailure,
   parseConfigList,
   runTransport,
   safeGitArgs,
@@ -285,6 +286,37 @@ test('gitEnv: Windows 上补原生 OpenSSH 且禁止交互提示', () => {
   if (win && process.env.SystemRoot) {
     assert.ok(env.GIT_SSH.endsWith('ssh.exe'))
     assert.equal(env.GIT_SSH_VARIANT, 'ssh')
+  }
+})
+
+test('gitEnv: Windows 清掉 GIT_SSH_COMMAND，并支持删除覆盖项', () => {
+  const env = gitEnv({ GIT_SSH_COMMAND: 'ssh -o Foo=bar', GIT_REPO_PUSH_DROP: undefined })
+  assert.equal('GIT_REPO_PUSH_DROP' in env, false)
+  if (win && nativeSshPath()) {
+    assert.ok(env.GIT_SSH.endsWith('ssh.exe'))
+    assert.equal(env.GIT_SSH_VARIANT, 'ssh')
+    assert.equal('GIT_SSH_COMMAND' in env, false)
+  }
+})
+
+test('findFallbackGit: Windows 上按约定顺序探测客户端自带 git', () => {
+  if (!win) return
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-repo-push-gitprobe-'))
+  try {
+    const local = path.join(root, 'Local')
+    const forkGit = path.join(local, 'Fork', 'gitInstance', '2.50.0', 'cmd', 'git.exe')
+    fs.mkdirSync(path.dirname(forkGit), { recursive: true })
+    fs.writeFileSync(forkGit, '')
+    const env = { LOCALAPPDATA: local, ProgramFiles: path.join(root, 'PF') }
+    assert.equal(findFallbackGit(env), forkGit)
+    fs.rmSync(forkGit, { force: true })
+    const desktopGit = path.join(local, 'GitHubDesktop', 'app-3.5', 'resources', 'app', 'git', 'cmd', 'git.exe')
+    fs.mkdirSync(path.dirname(desktopGit), { recursive: true })
+    fs.writeFileSync(desktopGit, '')
+    assert.equal(findFallbackGit(env), desktopGit)
+    assert.equal(findFallbackGit({ LOCALAPPDATA: path.join(root, 'none'), ProgramFiles: path.join(root, 'none') }), undefined)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })
 
@@ -723,6 +755,93 @@ test('runTransport clone: 白名单内目标标记受信；越界目标/非空�
     () => runTransport({ action: 'clone', source: 'ext::sh -c evil', dest: 'x' }, transportExec, config, {}, { runGit: run }),
     /ext::/,
   )
+})
+
+test('runTransport clone: ssh 管道/variant 失败只重试一次；mkstemp 告警且退出 0 算成功', async () => {
+  let cloneCalls = 0
+  let retryOptions
+  const { run } = fakeGit({
+    match(_repo, args, options) {
+      const cmd = args.join(' ')
+      if (cmd.includes('clone')) {
+        cloneCalls += 1
+        if (cloneCalls === 1) {
+          return { code: 128, stdout: '', stderr: "ssh variant 'simple' does not support setting port" }
+        }
+        retryOptions = options
+        return {
+          code: 0,
+          stdout: '',
+          stderr: 'hostfile_replace_entries: mkstemp: Permission denied\nCloning into repoC...',
+        }
+      }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport(
+    { action: 'clone', source: 'ssh://git@example.com:8014/team/repoC.git', dest: 'repoC' },
+    transportExec,
+    transportConfig(),
+    {},
+    { runGit: run },
+  )
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'cloned')
+  assert.equal(cloneCalls, 2)
+  assert.equal(retryOptions.extraEnv.GIT_SSH_VARIANT, 'ssh')
+  assert.equal(retryOptions.extraEnv.GIT_SSH_COMMAND, undefined)
+  assert.match(result.output, /mkstemp: Permission denied/)
+
+  let authCalls = 0
+  const auth = fakeGit({
+    match(_repo, args) {
+      if (args.join(' ').includes('clone')) {
+        authCalls += 1
+        return { code: 128, stdout: '', stderr: 'Permission denied (publickey).' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const denied = await runTransport(
+    { action: 'clone', source: 'ssh://git@example.com:8014/team/repoD.git', dest: 'repoD' },
+    transportExec,
+    transportConfig(),
+    {},
+    { runGit: auth.run },
+  )
+  assert.equal(denied.ok, false)
+  assert.equal(denied.code, 'auth')
+  assert.equal(authCalls, 1)
+  assert.equal(isSshPipeFailure({ code: 1, stderr: 'fatal: unable to fork' }), true)
+  assert.equal(isSshPipeFailure({ code: 0, stderr: 'fatal: unable to fork' }), false)
+})
+
+test('runTransport clone: 目标已是 git 仓库时跳过并报告 HEAD（clone 幂等）', async () => {
+  const dest = path.join(transportWorkspace, 'existingRepo')
+  fs.mkdirSync(path.join(dest, '.git'), { recursive: true })
+  fs.writeFileSync(path.join(dest, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  const { calls, run } = fakeGit({
+    match(_repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('log -1 --oneline')) return { code: 0, stdout: 'abc1234 initial\n', stderr: '' }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport(
+    { action: 'clone', source: 'https://example.com/team/existing.git', dest: 'existingRepo' },
+    transportExec,
+    transportConfig(),
+    {},
+    { runGit: run },
+  )
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'exists')
+  assert.equal(result.branch, 'main')
+  assert.match(result.detail, /已存在，跳过 clone/)
+  assert.match(result.detail, /abc1234 initial/)
+  assert.equal(calls.some((call) => call.args.includes('clone')), false)
 })
 
 test('runTransport fetch: 不可信仓库带安全前缀与 upload-pack 覆盖；可信仓库保持原命令', async () => {

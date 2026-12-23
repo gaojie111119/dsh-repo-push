@@ -258,7 +258,14 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
 ```
 
 - **Clone source is not allowlisted**; `ext::` / `fd::` protocols are still rejected because they execute local
-  commands. `dest` must stay inside the session workspace and must not be a non-empty directory.
+  commands. `dest` must stay inside the session workspace; a non-empty directory that is not a git repository is
+  rejected.
+- **Idempotent clone and Windows ssh fallback**: if `dest` is already a git repository, clone is skipped and returns
+  `action: "exists"` with the HEAD summary. On Windows, host git uses native OpenSSH (`GIT_SSH` without arguments,
+  `GIT_SSH_VARIANT=ssh`, clearing `GIT_SSH_COMMAND` which would override it); an ssh pipe / `ssh variant 'simple'`
+  failure retries once with native OpenSSH; a `mkstemp` known_hosts warning with exit code 0 is not a failure; when
+  `git` is not on PATH, client-bundled git executables are probed (Fork → GitHub Desktop → standard locations,
+  never installed).
 - **Commit/push allowlist is unchanged**: a cloned or fetched non-whitelisted repository can never commit or push
   through `repo_push`. Clone responses include `trusted: false` when the destination is outside `repos`/`patterns`.
 - **Untrusted repositories**: repositories outside `repos`/`patterns`/`trustedRepos` are treated as untrusted

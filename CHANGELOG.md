@@ -4,6 +4,16 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] — 2026-12-23
+
+### Added
+
+- `repo_sync` clone is now idempotent for existing repositories: an existing git repository at `dest` is skipped
+  with `action: "exists"` plus its HEAD line; Windows host git forces native OpenSSH with
+  `GIT_SSH`/`GIT_SSH_VARIANT=ssh` (clearing `GIT_SSH_COMMAND`) and retries at most once on ssh pipe /
+  `ssh variant 'simple'` failures; `mkstemp` known_hosts warnings with exit code 0 stay successful; `git` not on
+  PATH falls back to probing client-bundled git executables without installing anything.
+
 ## [0.5.0] — 2026-12-23
 
 ### Added
