@@ -1,7 +1,8 @@
 # dsh-repo-push
 
 [DSH](https://github.com/deepseek-ai/deepseek-harness) 宿主插件：让 agent 在 **`workspace-write`** 会话里照常
-**在宿主进程里提交并推送 git 仓库**。注册一个原生工具 `repo_push`；典型用途是 agent 自己维护的文档 / 知识库仓库。
+**在宿主进程里提交并推送 git 仓库**。注册原生工具 `repo_push` 与 `repo_sync`；典型用途是 agent 自己维护的文档 / 知识库仓库，
+以及需要宿主进程完成的 git 传输（clone / fetch / pull / ls-remote / remote / submodule / archive / lfs）。
 
 [English](README.md)
 
@@ -51,6 +52,8 @@ dsh plugin --profile <profile> add "$DSH_HOME/tools/dsh-repo-push"
     remote: origin
     allowPush: true
     allowDefaultRepo: false
+    fetchRoots: []             # 非白名单仓库额外允许 fetch/pull 的根
+    trustedRepos: []           # 额外视为受信（可执行其 hooks/本地配置）的仓库根
     timeoutMs: 120000
     gitPath: git
 ```
@@ -60,12 +63,14 @@ dsh plugin --profile <profile> add "$DSH_HOME/tools/dsh-repo-push"
 | `repos` | `string[]` | `[]` | 允许推送的仓库根白名单。绝对路径原样使用；**相对路径按会话工作区解析**，且只在该子目录存在时生效；`~` 展开为用户目录。为空时只允许当前会话工作区；**没列出的都禁止**。 |
 | `patterns` | `string[]` | `[]` | 额外授权的 glob 模式（见下文）。相对模式比对**相对会话工作区**的路径，绝对模式比对绝对路径。**只负责授权**，不参与默认仓库选择。 |
 | `defaultRepo` | `string` | `""` | 调用未给 `repo` 时用的仓库；仅在 `allowDefaultRepo: true` 时生效。 |
-| `remotes` | `string[]` | `['origin']` | 调用可选的远端名白名单。每个名字必须匹配 `^[A-Za-z0-9._-]+$`；空项丢弃、重复项去重。`remote` 必须在其中。 |
+| `remotes` | `string[]` | `['origin']` | 调用可选的远端名白名单。每个名字必须匹配 `^(?!-)[A-Za-z0-9._-]+$`；空项丢弃、重复项去重。`remote` 必须在其中。 |
 | `remote` | `string` | `origin` | 调用默认使用的远端；必须在 `remotes` 中，且仓库里已经存在。 |
 | `sync` | `'none' \| 'ff-only' \| 'rebase'` | `'ff-only'` | 推送前先 fetch 并与远端对齐（见下文）。 |
 | `allowPush` | `boolean` | `true` | 设为 `false` 则只提交不推送。 |
 | `allowDefaultRepo` | `boolean` | `false` | `false` 时每次调用都必须给 `repo`；设 `true` 才允许回落到 `defaultRepo` / 会话工作区。 |
-| `timeoutMs` | `number` | `120000` | 单条 git 命令超时。 |
+| `fetchRoots` | `string[]` | `[]` | 非白名单仓库额外允许 `repo_sync` 传输操作的根；会话工作区始终允许传输。 |
+| `trustedRepos` | `string[]` | `[]` | 额外视为受信、允许执行仓库自身 hooks/本地配置命令的根。`repos`/`patterns` 内仓库默认受信；新 clone 的非白名单仓库默认不可信。 |
+| `timeoutMs` | `number` | `120000` | 单条 git 命令超时；`repo_sync` 用它作为提升为后台 job 前的前台等待上限。 |
 | `gitPath` | `string` | `git` | git 可执行文件路径或命令名。 |
 
 配置有错**不会**阻塞宿主加载：插件照常注册，调用时返回 `invalid-config` 并列出具体问题。
@@ -220,6 +225,28 @@ repo_push({ repo: "<工作树路径>", prune: true, base: "release/1.0" })   # �
 与 mirror 一样，prune 拒绝互相矛盾的入参：`paths`、`message`、`branch`、`mirror`、`push: true`
 都返回 `invalid-args`；它不消费 `allowPush`，`allowPush: false` 时也能校验。
 
+### 传输操作（`repo_sync`）
+
+`repo_sync` 把其余需要管道子进程的 git 操作搬到宿主进程：
+
+```
+repo_sync({ action: "clone", source: "<URL 或本地路径>", dest: "repoA", branch: "main" })
+repo_sync({ action: "fetch", repo: "repoA", remote: "origin", prune: true })
+repo_sync({ action: "pull", repo: "repoA", branch: "main" })
+repo_sync({ action: "ls-remote", source: "<URL 或路径>" })
+repo_sync({ action: "remote-update", repo: "repoA" })
+repo_sync({ action: "remote-prune", repo: "repoA" })
+repo_sync({ action: "submodule-update", repo: "repoA" })
+repo_sync({ action: "archive", source: "<URL>", branch: "main", dest: "out/a.tar" })
+repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
+```
+
+- **clone 源地址不设白名单**，但仍拒绝会在本地执行命令的 `ext::` / `fd::` 协议；`dest` 必须在会话工作区内且不能是已存在非空目录。
+- **提交/推送白名单不变**：clone 或 fetch 的非白名单仓库仍然不能通过 `repo_push` 提交或推送；clone 结果里可用 `trusted: false` 看出目标不在白名单内。
+- **不可信仓库**：不在 `repos`/`patterns`/`trustedRepos` 内的仓库按不可信内容处理：hooks 被绕过（`core.hooksPath` 指向空的临时目录），扫描本地配置中的可执行项（`core.hooksPath`、`core.sshCommand`、`credential.*`、`filter.*`、`merge.*.driver`、`diff.*.textconv`、`protocol.*.allow`、`submodule.*.update = !...` 等），发现即拒绝；默认不递归子模块；禁用 `ext::`/`fd::`。`repos`/`patterns` 内仓库默认受信，其他的要显式加入 `trustedRepos` 才受信。
+- **pull** 跟随配置的 `sync` 模式（默认 `ff-only`，`sync: rebase` 时 rebase）；冲突会 abort 并返回 `rebase-conflict`，永不 force 或生成 merge commit。`lfs-push` 还要求仓库在白名单内且 `allowPush: true`。
+- **长耗时与超时**：有 job 注册表时，传输执行注册为后台 job 并持续输出进度（约每 2.5 秒写入一条进度，UI 进度行约每秒更新）。调用最多等待 `timeoutMs`；仍在运行则返回 `action: "running"` + `jobId` + 最新进度，而不是杀掉传输；之后用 `job_output` 查看、`job_kill` 终止。没有 job 注册表时退化为受 `timeoutMs` 限制的前台命令。
+
 ### 失败码
 
 | code | 含义 / 下一步 |
@@ -234,16 +261,21 @@ repo_push({ repo: "<工作树路径>", prune: true, base: "release/1.0" })   # �
 | `remote-branch-exists` | prune 时远端仍能查到该分支：MR 未合并，或服务端没删源分支；不要移除工作树。 |
 | `base-not-found` | prune 时找不到 `<remote>/<base>`；确认 `base`（默认 `main`）或先 fetch。 |
 | `branch-not-merged` | prune 时远端分支已删，但当前分支的提交/内容不在 base 上；不要移除工作树，先确认 MR。 |
+| `untrusted-config` | 非白名单仓库的本地配置或 `.gitmodules` 含可执行项；加入 `repos`/`trustedRepos` 或移除该项。 |
+| `aborted` | 等待传输 job 时调用被取消。 |
+| `running` | 非失败：`repo_sync` 把长传输提升为后台 job，用返回的 `jobId` 和 `job_output` 查看进度。 |
 | `invalid-args` / `invalid-config` | 调用或插件配置有误，**没有执行任何命令**；镜像模式下的提交/分支参数冲突、prune 模式下的提交/推送参数冲突也归这里。 |
 
 ## 安全模型
 
 - 工具**刻意**在宿主进程执行 git——这才是绕开管道限制的关键。白名单是权限边界：白名单内的仓库，
   agent 可以推任意内容。
-- 只执行 `add -- <paths>` / `commit -F - -- <paths>` / `push <remote> <branch>`；镜像模式额外只执行
+- `repo_push` 只执行 `add -- <paths>` / `commit -F - -- <paths>` / `push <remote> <branch>`；镜像模式额外只执行
   `push <remote> --all` / `--tags`；prune 模式只执行 `fetch --prune` 与 `show-ref` / `rev-parse` /
-  `merge-base` / `cherry` / `diff` / `rev-list` 这类只读校验。无 force push、无 remote 改写、无任意 shell。
+  `merge-base` / `cherry` / `diff` / `rev-list` 这类只读校验。`repo_sync` 只执行上列固定传输动作。无 force push、无 remote 改写、无任意 shell。
+- `repo_sync` 放开的只是传输（clone/fetch/pull/...），**绝不授予提交/推送权限**；白名单外仓库按不可信内容处理（禁仓库 hooks/本地配置命令，含可执行项的本地配置直接拒绝），白名单内仓库默认受信。clone/archive 目标必须留在会话工作区内。
 - 远端名是第二道白名单：`remote` 必须是 `remotes` 之一，且名字只能匹配 `^[A-Za-z0-9._-]+$`，
+  （现为 `^(?!-)[A-Za-z0-9._-]+$`），
   所以无法通过 `remote` 参数夹带 git 选项。
 - 用的是当前用户凭据（`~/.ssh` 或凭据助手）；agent 密钥应无口令，宿主里无法交互输入。
 

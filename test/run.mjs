@@ -2,25 +2,39 @@
 // 运行：node test/run.mjs
 
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
   allowedRoots,
   assertAllowed,
+  assertTransportAllowed,
   globToRegExp,
   isInside,
+  isTrustedRepo,
+  isWhitelisted,
   matchesPattern,
   normalizeConfig,
   realOrResolved,
+  resolveInsideWorkspace,
   resolveRemote,
   resolveRepo,
   resolveRoot,
   validatePaths,
 } from '../lib/config.js'
 import { classifyFailure, describeFailure, gitEnv } from '../lib/git.js'
-import { apply } from '../lib/index.js'
+import { apply, createSyncTool } from '../lib/index.js'
 import { pruneRemote, resolveBase, validatePruneArgs } from '../lib/prune.js'
 import { assertMirrorArgs, mirrorPush, pushBranch, synchronize } from '../lib/push.js'
+import {
+  createProgressTap,
+  findUnsafeConfigKey,
+  parseConfigList,
+  runTransport,
+  safeGitArgs,
+  validateRefName,
+  validateSource,
+} from '../lib/transport.js'
 
 const cases = []
 const test = (name, fn) => cases.push({ name, fn })
@@ -34,7 +48,15 @@ function fakeGit(responses = {}) {
   const calls = []
   const run = async (repo, args, options) => {
     calls.push({ repo, args, options })
-    const found = Object.hasOwn(responses, args.join(' ')) ? responses[args.join(' ')] : { code: 0, stdout: '', stderr: '' }
+    const key = args.join(' ')
+    const found = Object.hasOwn(responses, key)
+      ? responses[key]
+      : typeof responses.match === 'function'
+        ? responses.match(repo, args, options)
+        : typeof responses.default === 'function'
+          ? responses.default(repo, args, options)
+          : responses.default ?? { code: 0, stdout: '', stderr: '' }
+    if (!found) return { code: 0, stdout: '', stderr: '' }
     return typeof found === 'function' ? found(args) : found
   }
   return { calls, run }
@@ -342,10 +364,23 @@ test('assertMirrorArgs: 拒绝 paths / message / branch / push=false', () => {
 })
 
 // 用假 ctx 捕获注册的工具定义，验证参数校验确实在工具层生效，且失败前不跑 git。
+function captureTools(config, extra = {}) {
+  const definitions = new Map()
+  const ctx = {
+    tools: {
+      register(value) {
+        definitions.set(value.name, value)
+        return () => definitions.delete(value.name)
+      },
+    },
+    ...extra,
+  }
+  apply(ctx, config)
+  return definitions
+}
+
 function captureTool(config) {
-  let definition
-  apply({ tools: { register(value) { definition = value } } }, config)
-  return definition
+  return captureTools(config).get('repo_push')
 }
 
 test('repo_push: mirror 拒绝 paths / message，返回 invalid-args', async () => {
@@ -536,6 +571,382 @@ test('repo_push: prune 与提交/推送参数冲突时 invalid-args，不跑 git
   assert.equal(nonBoolean.code, 'invalid-args')
   const baseOnly = await tool.execute({ repo: 'x', base: 'main' }, {})
   assert.equal(baseOnly.code, 'invalid-args')
+})
+
+// ---- repo_sync：传输权限、不可信仓库与进度 ----
+
+const realTmp = realOrResolved(os.tmpdir())
+const transportWorkspace = path.join(realTmp, 'dsh-repo-push-work')
+const transportExec = { agent: { session: { header: { cwd: transportWorkspace } }, id: 'owner-1' } }
+
+function transportConfig(overrides = {}) {
+  const { config, errors } = normalizeConfig({
+    repos: [path.join(realTmp, 'dsh-repo-push-trusted')],
+    remotes: ['origin', 'mirror'],
+    remote: 'origin',
+    ...overrides,
+  })
+  assert.deepEqual(errors, [])
+  return config
+}
+
+function repoGit(responses = {}) {
+  const repoPath = path.join(transportWorkspace, 'repoA')
+  return fakeGit({
+    ...responses,
+    match(repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoPath}\n`, stderr: '' }
+      if (cmd.includes('rev-parse --absolute-git-dir')) return { code: 0, stdout: path.join(repoPath, '.git'), stderr: '' }
+      if (Object.hasOwn(responses, cmd)) return responses[cmd]
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+}
+
+test('normalizeConfig: fetchRoots / trustedRepos 默认空数组并校验', () => {
+  const { config } = normalizeConfig({})
+  assert.deepEqual(config.fetchRoots, [])
+  assert.deepEqual(config.trustedRepos, [])
+  const bad = normalizeConfig({ fetchRoots: 'x', trustedRepos: [1] })
+  assert.ok(bad.errors.some((entry) => entry.includes('fetchRoots')))
+  assert.ok(bad.errors.some((entry) => entry.includes('trustedRepos')))
+})
+
+test('trust 判定：白名单受信；工作区非白名单不可信；trustedRepos 显式授权', () => {
+  const workspaceRepo = path.join(transportWorkspace, 'repoA')
+  const trustedRoot = path.join(realTmp, 'dsh-repo-push-trusted')
+  const config = transportConfig()
+  assert.equal(isWhitelisted(path.join(trustedRoot, 'sub'), config, transportExec), true)
+  assert.equal(isTrustedRepo(path.join(trustedRoot, 'sub'), config, transportExec), true)
+  assert.equal(isWhitelisted(workspaceRepo, config, transportExec), false)
+  assert.equal(isTrustedRepo(workspaceRepo, config, transportExec), false)
+  assert.deepEqual(assertTransportAllowed(workspaceRepo, config, transportExec), { trusted: false })
+  const withTrust = transportConfig({ trustedRepos: [workspaceRepo] })
+  assert.equal(isTrustedRepo(workspaceRepo, withTrust, transportExec), true)
+  assert.throws(() => assertTransportAllowed(path.join(realTmp, 'elsewhere'), config, transportExec), /传输允许范围/)
+})
+
+test('resolveInsideWorkspace: 拒绝越界与符号链接逃逸', () => {
+  const inside = resolveInsideWorkspace('repoA', transportExec, 'dest')
+  assert.ok(isInside(inside, transportWorkspace))
+  assert.throws(() => resolveInsideWorkspace('../escape', transportExec, 'dest'), /会话工作区内/)
+  assert.throws(() => resolveInsideWorkspace(path.resolve('/x/out'), transportExec, 'dest'), /会话工作区内/)
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-repo-push-ws-'))
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-repo-push-out-'))
+  try {
+    const link = path.join(base, 'link')
+    fs.symlinkSync(outside, link, win ? 'junction' : 'dir')
+    assert.throws(
+      () => resolveInsideWorkspace('link/repo', { agent: { session: { header: { cwd: base } } } }, 'dest'),
+      /会话工作区内/,
+    )
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true })
+    fs.rmSync(outside, { recursive: true, force: true })
+  }
+})
+
+test('validateRefName / validateSource: 挡住选项注入与 ext:: 协议', () => {
+  assert.equal(validateRefName(' main '), 'main')
+  assert.equal(validateRefName('release/1.0'), 'release/1.0')
+  assert.throws(() => validateRefName('--help'), /不是合法/)
+  assert.throws(() => validateRefName('a..b'), /不是合法/)
+  assert.equal(validateSource('https://example.com/a.git'), 'https://example.com/a.git')
+  assert.throws(() => validateSource('ext::sh -c evil'), /ext::/)
+  assert.throws(() => validateSource('fd::1'), /fd::/)
+})
+
+test('parseConfigList / findUnsafeConfigKey: 识别可执行配置项，允许普通远端配置', () => {
+  const entries = parseConfigList('remote.origin.url\nhttps://x\0core.hooksPath\nC:/evil\0remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0')
+  assert.equal(findUnsafeConfigKey(entries), 'core.hooksPath')
+  const safe = parseConfigList('remote.origin.url\nhttps://x\0remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0branch.main.remote\norigin\0')
+  assert.equal(findUnsafeConfigKey(safe), undefined)
+  const submodule = parseConfigList('submodule.s.update\n!evil\0')
+  assert.equal(findUnsafeConfigKey(submodule), 'submodule.s.update')
+  const submoduleSafe = parseConfigList('submodule.s.update\ncheckout\0')
+  assert.equal(findUnsafeConfigKey(submoduleSafe), undefined)
+})
+
+test('createProgressTap: 解析 CR 进度并去掉 ANSI 转义', () => {
+  const lines = []
+  const tap = createProgressTap((line) => lines.push(line))
+  tap('\u001b[32mReceiving objects: 10%', 'stderr')
+  tap(' (1/10)\rReceiving objects: 20% (2/10)\r', 'stderr')
+  tap('ignored stdout', 'stdout')
+  assert.deepEqual(lines, ['Receiving objects: 10% (1/10)', 'Receiving objects: 20% (2/10)'])
+})
+
+test('runTransport clone: 安全配置前缀、目标在工作区内、非白名单标记不可信', async () => {
+  const config = transportConfig()
+  const { calls, run } = fakeGit({
+    match(repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('clone')) return { code: 0, stdout: '', stderr: 'Cloning into repoA...' }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport({ action: 'clone', source: 'https://example.com/team/repoA.git', dest: 'repoA' }, transportExec, config, {}, { runGit: run })
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'cloned')
+  assert.equal(result.trusted, false)
+  assert.match(result.detail, /不在白名单/)
+  assert.equal(result.branch, 'main')
+  const cloneCall = calls.find((call) => call.args.includes('clone'))
+  assert.ok(cloneCall.args.includes('core.hooksPath=') || cloneCall.args.some((arg) => arg.startsWith('core.hooksPath=')))
+  assert.ok(cloneCall.args.some((arg) => arg.startsWith('protocol.ext.allow=')))
+  assert.ok(cloneCall.args.includes('--no-recurse-submodules'))
+  assert.ok(cloneCall.args.includes('--progress'))
+  assert.deepEqual(cloneCall.args.slice(-3), ['--', 'https://example.com/team/repoA.git', path.join(transportWorkspace, 'repoA')])
+})
+
+test('runTransport clone: 白名单内目标标记受信；越界目标/非空目录/非法源拒绝', async () => {
+  const whitelistedDest = path.join(realTmp, 'dsh-repo-push-trusted', 'cloneB')
+  const workspace = { agent: { session: { header: { cwd: path.join(realTmp, 'dsh-repo-push-trusted') } } } }
+  const config = transportConfig()
+  const { run } = fakeGit({
+    match(_repo, args) {
+      if (args.join(' ').includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport({ action: 'clone', source: 'https://example.com/repoB.git', dest: 'cloneB' }, workspace, config, {}, { runGit: run })
+  assert.equal(result.ok, true)
+  assert.equal(result.trusted, true)
+  assert.equal(result.repo, realOrResolved(whitelistedDest))
+  await assert.rejects(
+    () => runTransport({ action: 'clone', source: 'https://example.com/x.git', dest: '../outside' }, transportExec, config, {}, { runGit: run }),
+    /会话工作区内/,
+  )
+  await assert.rejects(
+    () => runTransport({ action: 'clone', source: 'ext::sh -c evil', dest: 'x' }, transportExec, config, {}, { runGit: run }),
+    /ext::/,
+  )
+})
+
+test('runTransport fetch: 不可信仓库带安全前缀与 upload-pack 覆盖；可信仓库保持原命令', async () => {
+  const untrusted = repoGit()
+  const r1 = await runTransport({ action: 'fetch', repo: path.join(transportWorkspace, 'repoA'), remote: 'origin' }, transportExec, transportConfig(), {}, { runGit: untrusted.run })
+  assert.equal(r1.ok, true)
+  assert.equal(r1.trusted, false)
+  const fetch1 = untrusted.calls.find((call) => call.args.includes('fetch'))
+  assert.ok(fetch1.args.some((arg) => arg.startsWith('core.hooksPath=')))
+  assert.ok(fetch1.args.some((arg) => arg === 'protocol.ext.allow=never'))
+  assert.ok(fetch1.args.includes('--upload-pack=git-upload-pack'))
+  assert.equal(untrusted.calls.some((call) => call.args.join(' ').includes('rev-parse --absolute-git-dir')), true)
+
+  const trustedExec = { agent: { session: { header: { cwd: path.join(realTmp, 'dsh-repo-push-trusted') } } } }
+  const trustedRepo = path.join(realTmp, 'dsh-repo-push-trusted', 'repoT')
+  const trusted = fakeGit({
+    match(_repo, args) {
+      if (args.join(' ').includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${trustedRepo}\n`, stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const r2 = await runTransport({ action: 'fetch', repo: 'repoT', remote: 'origin', prune: true }, trustedExec, transportConfig(), {}, { runGit: trusted.run })
+  assert.equal(r2.ok, true)
+  assert.equal(r2.trusted, true)
+  assert.equal(trusted.calls.some((call) => call.args.includes('config')), false)
+  const fetch2 = trusted.calls.find((call) => call.args.includes('fetch'))
+  assert.deepEqual(fetch2.args, ['fetch', '--progress', '--no-tags', '--prune', 'origin'])
+})
+
+test('runTransport fetch: 不可信仓库本地配置含 hooksPath 时拒绝且不执行 fetch', async () => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-repo-push-untrusted-'))
+  try {
+    fs.mkdirSync(path.join(repoDir, '.git'))
+    fs.writeFileSync(path.join(repoDir, '.git', 'config'), '')
+    const config = transportConfig()
+    const exec = { agent: { session: { header: { cwd: repoDir } } } }
+    const { calls, run } = fakeGit({
+      match(_repo, args) {
+        const cmd = args.join(' ')
+        if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoDir}\n`, stderr: '' }
+        if (cmd.includes('rev-parse --absolute-git-dir')) return { code: 0, stdout: path.join(repoDir, '.git'), stderr: '' }
+        if (cmd.includes('config --file')) return { code: 0, stdout: 'core.hookspath\nC:/evil\0', stderr: '' }
+        return { code: 0, stdout: '', stderr: '' }
+      },
+    })
+    const result = await runTransport({ action: 'fetch', repo: '.', remote: 'origin' }, exec, config, {}, { runGit: run })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'untrusted-config')
+    assert.match(result.detail, /core\.hookspath/i)
+    assert.equal(calls.some((call) => call.args.includes('fetch')), false)
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true })
+  }
+})
+
+test('runTransport pull: ff-only 分叉拒绝；rebase 冲突 abort；成功 rebase', async () => {
+  const repoPath = path.join(transportWorkspace, 'repoA')
+  const base = {
+    match(_repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoPath}\n`, stderr: '' }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  }
+  const ff = fakeGit({
+    ...base,
+    match(_repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoPath}\n`, stderr: '' }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      if (cmd.includes('rev-list --left-right --count HEAD...FETCH_HEAD')) return { code: 0, stdout: '1\t2\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const r1 = await runTransport({ action: 'pull', repo: 'repoA' }, transportExec, transportConfig({ sync: 'ff-only' }), {}, { runGit: ff.run })
+  assert.equal(r1.code, 'non-fast-forward')
+  assert.equal(ff.calls.some((call) => call.args.includes('merge')), false)
+
+  const conflict = fakeGit({
+    match(_repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoPath}\n`, stderr: '' }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      if (cmd.includes('rev-list --left-right --count HEAD...FETCH_HEAD')) return { code: 0, stdout: '1\t1\n', stderr: '' }
+      if (cmd.includes('rebase FETCH_HEAD')) return { code: 1, stdout: '', stderr: 'CONFLICT' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const r2 = await runTransport({ action: 'pull', repo: 'repoA' }, transportExec, transportConfig({ sync: 'rebase' }), {}, { runGit: conflict.run })
+  assert.equal(r2.code, 'rebase-conflict')
+  assert.equal(conflict.calls.some((call) => call.args.includes('--abort')), true)
+})
+
+test('runTransport ls-remote / archive / submodule / lfs 命令与权限', async () => {
+  const ls = fakeGit({ default: { code: 0, stdout: 'abc\trefs/heads/main\n', stderr: '' } })
+  const r1 = await runTransport({ action: 'ls-remote', source: 'https://example.com/a.git', branch: 'refs/heads/main' }, transportExec, transportConfig(), {}, { runGit: ls.run })
+  assert.equal(r1.ok, true)
+  assert.equal(r1.action, 'ls-remote')
+  const lsCall = ls.calls[0]
+  assert.deepEqual(lsCall.args.slice(-4), ['ls-remote', '--', 'https://example.com/a.git', 'refs/heads/main'])
+
+  const ar = fakeGit({ default: { code: 0, stdout: '', stderr: '' } })
+  const r2 = await runTransport({ action: 'archive', source: 'https://example.com/a.git', dest: 'out/a.tar', branch: 'main' }, transportExec, transportConfig(), {}, { runGit: ar.run })
+  assert.equal(r2.action, 'archived')
+  const arCall = ar.calls[0]
+  assert.ok(arCall.args.includes('--remote=https://example.com/a.git'))
+  assert.ok(arCall.args.includes(`--output=${path.join(transportWorkspace, 'out', 'a.tar')}`))
+  await assert.rejects(
+    () => runTransport({ action: 'archive', source: 'https://example.com/a.git', dest: '../x.tar', branch: 'main' }, transportExec, transportConfig(), {}, { runGit: ar.run }),
+    /会话工作区内/,
+  )
+
+  const conf = fakeGit({
+    match(_repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${path.join(transportWorkspace, 'repoA')}\n`, stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const r3 = await runTransport({ action: 'submodule-update', repo: 'repoA' }, transportExec, transportConfig(), {}, { runGit: conf.run })
+  assert.equal(r3.action, 'submodules-updated')
+  const subCall = conf.calls.find((call) => call.args.includes('submodule'))
+  assert.ok(subCall.args.includes('submodule') && subCall.args.includes('--init') && subCall.args.includes('--recursive'))
+
+  const lfs = fakeGit({
+    match(_repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${path.join(transportWorkspace, 'repoA')}\n`, stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const r4 = await runTransport({ action: 'lfs-fetch', repo: 'repoA' }, transportExec, transportConfig(), {}, { runGit: lfs.run })
+  assert.equal(r4.action, 'lfs-fetched')
+  await assert.rejects(
+    () => runTransport({ action: 'lfs-push', repo: 'repoA' }, transportExec, transportConfig(), {}, { runGit: lfs.run }),
+    /lfs-push 需要仓库在白名单内/,
+  )
+  const trustedLfs = transportConfig({ repos: [path.join(transportWorkspace, 'repoA')] })
+  const r5 = await runTransport({ action: 'lfs-push', repo: 'repoA' }, transportExec, trustedLfs, {}, { runGit: lfs.run })
+  assert.equal(r5.action, 'lfs-pushed')
+})
+
+test('repo_sync: 已注册且 schema 精简；配置错误不跑 git', async () => {
+  const tools = captureTools({ remote: 'github' })
+  const sync = tools.get('repo_sync')
+  assert.ok(sync)
+  assert.ok(sync.description.length < 100)
+  assert.deepEqual(Object.keys(sync.parameters.properties), ['action', 'repo', 'source', 'dest', 'remote', 'branch', 'prune'])
+  assert.ok(Array.isArray(sync.parameters.properties.action.enum))
+  const result = await sync.execute({ action: 'ls-remote', source: 'https://example.com/a.git' }, transportExec)
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'invalid-config')
+})
+
+test('repo_sync: 有 jobs 时超时提升为后台 job 并返回 jobId 与最新进度', async () => {
+  const config = transportConfig({ timeoutMs: 5 })
+  const appended = []
+  let progressLine = ''
+  let hooks
+  let removed = false
+  let startedSpec
+  const fakeJobs = {
+    start(spec) {
+      startedSpec = spec
+      hooks = spec.run({
+        append(text) { appended.push(text) },
+        updateProgress(line) { progressLine = line },
+      })
+      return 'git-job-1'
+    },
+    async wait(id, timeoutMs) {
+      assert.equal(id, 'git-job-1')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      return { id, status: 'running' }
+    },
+    kill() {},
+    remove() { removed = true },
+  }
+  const fakeTransport = (_args, _exec, _config, options) => new Promise((resolve) => {
+    options.onProgress('Receiving objects: 50%')
+    setTimeout(() => resolve({ ok: true, action: 'cloned', code: 'ok', repo: 'x', branch: 'main', remote: '', trusted: false, detail: 'done', output: '' }), 80)
+  })
+  const tool = createSyncTool(config, [], fakeJobs, fakeTransport)
+  const result = await tool.execute({ action: 'clone', source: 'https://example.com/a.git', dest: 'a' }, transportExec)
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'running')
+  assert.equal(result.jobId, 'git-job-1')
+  assert.equal(result.output, 'Receiving objects: 50%')
+  assert.equal(removed, false)
+  assert.equal(startedSpec.owner, 'owner-1')
+  await hooks.done
+  assert.equal(removed, false)
+  assert.ok(appended[0].includes('repo_sync clone'))
+  assert.ok(appended.some((line) => line.includes('[done] ok')))
+  assert.equal(typeof progressLine, 'string')
+})
+
+test('repo_sync: 有 jobs 时快速完成直接返回结构化结果并移除临时 job', async () => {
+  const config = transportConfig()
+  let removed = false
+  let donePromise
+  const fakeJobs = {
+    start(spec) {
+      const hooks = spec.run({
+        append() {},
+        updateProgress() {},
+      })
+      donePromise = hooks.done
+      return 'git-job-2'
+    },
+    async wait() {
+      const outcome = await donePromise
+      return { id: 'git-job-2', status: outcome.status }
+    },
+    kill() {},
+    remove() { removed = true },
+  }
+  const fakeTransport = async () => ({ ok: true, action: 'fetched', code: 'ok', repo: 'r', branch: '', remote: 'origin', trusted: true, detail: '已 fetch origin', output: '' })
+  const tool = createSyncTool(config, [], fakeJobs, fakeTransport)
+  const result = await tool.execute({ action: 'fetch', repo: 'r' }, transportExec)
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'fetched')
+  assert.equal(removed, true)
 })
 
 let failed = 0

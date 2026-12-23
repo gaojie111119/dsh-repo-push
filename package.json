@@ -1,7 +1,7 @@
 {
   "name": "dsh-repo-push",
-  "version": "0.4.0",
-  "description": "Let DSH agents commit and push a whitelisted git repository from the host process — works inside the Windows workspace-write sandbox",
+  "version": "0.5.0",
+  "description": "Let DSH agents commit/push whitelisted git repositories and run git transport (clone/fetch/pull/...) from the host process — works inside the Windows workspace-write sandbox",
   "type": "module",
   "main": "lib/index.js",
   "license": "MIT",
@@ -24,6 +24,9 @@
     "cordis",
     "git",
     "push",
+    "clone",
+    "fetch",
+    "transport",
     "docs",
     "sandbox",
     "windows"

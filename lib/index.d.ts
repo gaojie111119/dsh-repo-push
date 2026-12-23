@@ -22,6 +22,10 @@ export interface RepoPushConfig {
   allowPush?: boolean
   /** When `false` (default) every call must name its `repo`. */
   allowDefaultRepo?: boolean
+  /** Extra local repository roots where transport actions (fetch/pull/...) are allowed outside the whitelist and session workspace. */
+  fetchRoots?: string[]
+  /** Repository roots explicitly trusted to execute their own hooks/local-config commands even when not in `repos`/`patterns`. Whitelisted repositories are trusted by default. */
+  trustedRepos?: string[]
   /** Per-git-command timeout in milliseconds. Default `120000`. */
   timeoutMs?: number
   /** git executable path or command name. Default `git`. */
@@ -113,6 +117,40 @@ export interface RepoPushResult {
   output: string
 }
 
+/** Arguments accepted by the `repo_sync` transport tool. */
+export interface RepoSyncArgs {
+  /** Transport action: clone, fetch, pull, ls-remote, remote-update, remote-prune, submodule-update, archive, lfs-fetch, lfs-pull or lfs-push. */
+  action?: string
+  /** Local repository path (absolute or relative to the session workspace). */
+  repo?: string
+  /** Source URL or local path for clone, ls-remote and archive. */
+  source?: string
+  /** Clone destination or archive output path; must remain inside the session workspace. */
+  dest?: string
+  /** Remote name; must appear in `remotes`. */
+  remote?: string
+  /** Branch or ref name. */
+  branch?: string
+  /** Prune deleted remote refs for fetch / remote actions. */
+  prune?: boolean
+}
+
+/** Result payload of one `repo_sync` call. */
+export interface RepoSyncResult {
+  ok: boolean
+  action: string
+  code: string
+  detail: string
+  output: string
+  repo?: string
+  branch?: string
+  remote?: string
+  /** Present when a long transport call was promoted to a background job. */
+  jobId?: string
+  /** Whether the target repository is in the commit/push whitelist (or trustedRepos). */
+  trusted?: boolean
+}
+
 /** The minimal slice of the Cordis context this plugin uses. */
 export interface PluginContextLike {
   tools: {
@@ -130,3 +168,16 @@ export interface PluginContextLike {
 export declare const name: 'dsh-repo-push'
 export declare const inject: readonly ['tools']
 export declare function apply(ctx: PluginContextLike, config?: RepoPushConfig): void
+export declare function createSyncTool(
+  config: RepoPushConfig,
+  errors: string[],
+  jobs: unknown,
+  transport?: (...args: unknown[]) => Promise<RepoSyncResult>,
+): {
+  name: 'repo_sync'
+  description: string
+  parameters: Record<string, unknown>
+  output: { schema: Record<string, unknown>; render: (args: RepoSyncArgs, value: RepoSyncResult) => unknown }
+  execute: (args: RepoSyncArgs, exec?: unknown) => Promise<RepoSyncResult>
+  isConcurrencySafe: () => boolean
+}

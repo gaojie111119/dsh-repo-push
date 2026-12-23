@@ -4,6 +4,29 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — 2026-12-23
+
+### Added
+
+- New host tool `repo_sync` covering the transport operations that hit the Windows sandbox pipe restriction:
+  `clone`, `fetch`, `pull`, `ls-remote`, `remote-update`, `remote-prune`, `submodule-update`, `archive`,
+  `lfs-fetch`, `lfs-pull`, `lfs-push`. Tool schema and description are kept minimal (one tool, action enum,
+  seven short parameters).
+- Clone source addresses are unrestricted (except `ext::` / `fd::`); clone/archive destinations must stay inside
+  the session workspace. Commit/push still requires the `repos` / `patterns` allowlist — cloned non-whitelisted
+  repositories are reported as `trusted: false` and cannot be pushed.
+- Untrusted repositories (outside `repos` / `patterns` / `trustedRepos`) bypass hooks, refuse executable local
+  config / `.gitmodules` entries (`untrusted-config`), disable `ext::` / `fd::`, and avoid submodule recursion
+  during clone.
+- New config keys `fetchRoots` (extra non-whitelisted repository roots allowed for transport) and `trustedRepos`
+  (extra repositories trusted to run their own hooks/local-config commands; whitelisted repos are trusted by
+  default).
+- Transport calls run as background jobs when the job registry is available: progress lines are appended about
+  every 2.5s and a UI progress line updates about every 1s. A call waits up to `timeoutMs`, then returns
+  `action: "running"` + `jobId` + the latest progress instead of killing the transfer; follow up with
+  `job_output` / `job_kill`. Without a job registry it falls back to a bounded foreground command.
+- New failure codes `untrusted-config`, `aborted`, and the non-failure `running` action.
+
 ## [0.4.0] — 2026-12-09
 
 ### Added

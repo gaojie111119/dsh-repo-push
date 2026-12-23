@@ -1,8 +1,9 @@
 # dsh-repo-push
 
 A [DSH](https://github.com/deepseek-ai/deepseek-harness) host plugin that lets an agent **commit and push a git repository** from the host process while the session stays
-in `workspace-write` mode. It registers a single native tool, `repo_push`. Typical use: docs and knowledge-base
-repositories that an agent maintains on its own.
+in `workspace-write` mode. It registers `repo_push` and `repo_sync`. Typical use: docs and knowledge-base
+repositories that an agent maintains on its own; `repo_sync` covers the other host-side git
+transfers (`clone`, `fetch`, `pull`, `ls-remote`, `remote`, `submodule`, `archive`, `lfs`).
 
 [中文说明](README.zh.md)
 
@@ -52,6 +53,8 @@ The plugin is a bundle patch that inserts one row (`id: repo-push`).
     remotes: [origin, github]   # github is the read-only mirror
     remote: origin
     allowPush: true
+    fetchRoots: []              # extra non-whitelisted repos allowed for fetch/pull
+    trustedRepos: []            # extra repos trusted to run their own hooks/config
     timeoutMs: 120000
     gitPath: git
 ```
@@ -61,12 +64,14 @@ The plugin is a bundle patch that inserts one row (`id: repo-push`).
 | `repos` | `string[]` | `[]` | Allowlist of repository roots. Absolute paths are used as-is; **relative paths resolve against the session workspace**, and a relative entry only counts when that subdirectory exists. `~` expands to the home directory. Empty means only the current session workspace. Anything not listed is refused. |
 | `patterns` | `string[]` | `[]` | Glob patterns that also authorize a repository root (see below). Relative patterns match the path relative to the session workspace; absolute patterns match the absolute path. **Authorization only** — a pattern never picks the default repo. |
 | `defaultRepo` | `string` | `""` | Repository used when a call omits `repo` — only meaningful with `allowDefaultRepo: true`. |
-| `remotes` | `string[]` | `['origin']` | Remote names a call may target. Each name must match `^[A-Za-z0-9._-]+$`; blank entries are dropped and duplicates removed. `remote` must be one of them. |
+| `remotes` | `string[]` | `['origin']` | Remote names a call may target. Each name must match `^(?!-)[A-Za-z0-9._-]+$`; blank entries are dropped and duplicates removed. `remote` must be one of them. |
 | `remote` | `string` | `origin` | Default remote for calls; must appear in `remotes`. It must already exist in the repository. |
 | `sync` | `'none' \| 'ff-only' \| 'rebase'` | `'ff-only'` | What to do before pushing: fetch, then integrate remote commits (see below). |
 | `allowPush` | `boolean` | `true` | Set to `false` for a commit-only deployment. |
 | `allowDefaultRepo` | `boolean` | `false` | When `false`, every call must name its `repo`. Set to `true` to let calls fall back to `defaultRepo` / the workspace root. |
-| `timeoutMs` | `number` | `120000` | Per-git-command timeout. |
+| `fetchRoots` | `string[]` | `[]` | Extra local repository roots where `repo_sync` transport actions may run when the repo is not whitelisted. The session workspace is always transport-allowed. |
+| `trustedRepos` | `string[]` | `[]` | Extra roots whose repositories are trusted to execute their own hooks/local-config commands. Repositories in `repos`/`patterns` are trusted by default; freshly cloned non-whitelisted repositories are not. |
+| `timeoutMs` | `number` | `120000` | Per-git-command timeout; for `repo_sync` it is the foreground wait before promoting to a background job. |
 | `gitPath` | `string` | `git` | Path or command name for the git executable. |
 
 Invalid configuration never breaks host startup: the plugin still loads, and every call returns
@@ -236,6 +241,41 @@ Like mirror mode, prune rejects contradictory arguments: `paths`, `message`, `br
 `push: true` return `invalid-args`. It does not consume `allowPush`, so it still works with
 `allowPush: false`.
 
+### Transport operations (`repo_sync`)
+
+`repo_sync` runs the other git operations that need child-process pipes in the host process:
+
+```
+repo_sync({ action: "clone", source: "<url or local path>", dest: "repoA", branch: "main" })
+repo_sync({ action: "fetch", repo: "repoA", remote: "origin", prune: true })
+repo_sync({ action: "pull", repo: "repoA", branch: "main" })
+repo_sync({ action: "ls-remote", source: "<url or path>" })
+repo_sync({ action: "remote-update", repo: "repoA" })
+repo_sync({ action: "remote-prune", repo: "repoA" })
+repo_sync({ action: "submodule-update", repo: "repoA" })
+repo_sync({ action: "archive", source: "<url>", branch: "main", dest: "out/a.tar" })
+repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
+```
+
+- **Clone source is not allowlisted**; `ext::` / `fd::` protocols are still rejected because they execute local
+  commands. `dest` must stay inside the session workspace and must not be a non-empty directory.
+- **Commit/push allowlist is unchanged**: a cloned or fetched non-whitelisted repository can never commit or push
+  through `repo_push`. Clone responses include `trusted: false` when the destination is outside `repos`/`patterns`.
+- **Untrusted repositories**: repositories outside `repos`/`patterns`/`trustedRepos` are treated as untrusted
+  content. Their hooks are bypassed (`core.hooksPath` points to an empty temp dir), their local config is scanned
+  for executable keys (`core.hooksPath`, `core.sshCommand`, `credential.*`, `filter.*`, `merge.*.driver`,
+  `diff.*.textconv`, `protocol.*.allow`, `submodule.*.update = !...`, etc.) and refused if present, submodule
+  recursion is off by default, and `ext::`/`fd::` are disabled. Repositories in `repos`/`patterns` are trusted
+  by default; add others to `trustedRepos` only when you trust them.
+- **Pull** follows the configured `sync` mode (`ff-only` unless `sync: rebase`); rebase conflicts abort and return
+  `rebase-conflict`, never force or merge-commit. `lfs-push` additionally requires the repo to be whitelisted and
+  `allowPush: true`.
+- **Long operations and timeout**: when the job registry is available, each transport call runs as a background
+  job with live progress lines (updated every ~2.5s and a UI progress line every ~1s). The call waits up to
+  `timeoutMs`; if still running it returns `action: "running"` + `jobId` + the latest progress instead of killing
+  the transfer. Continue with `job_output` and stop with `job_kill`. Without a job registry it falls back to a
+  foreground command bounded by `timeoutMs`.
+
 ### Failure codes
 
 | Code | Meaning / next step |
@@ -250,6 +290,9 @@ Like mirror mode, prune rejects contradictory arguments: `paths`, `message`, `br
 | `remote-branch-exists` | prune found the branch on the remote: the MR is not merged, or the server kept the source branch. Do not remove the worktree. |
 | `base-not-found` | prune cannot find `<remote>/<base>`; check `base` (default `main`) or fetch first. |
 | `branch-not-merged` | prune found the remote branch gone, but the current branch's commits/content are not on base. Do not remove the worktree; check the MR. |
+| `untrusted-config` | A non-whitelisted repository's local config or `.gitmodules` contains an executable entry; add it to `repos`/`trustedRepos` or remove the entry. |
+| `aborted` | The tool call was cancelled while waiting on a transport job. |
+| `running` | Not a failure: `repo_sync` promoted a long transfer to a job; read progress with `job_output` using `jobId`. |
 | `invalid-args` / `invalid-config` | Call or plugin configuration is wrong; nothing was executed. Mirror mode also rejects commit/branch arguments here, as does prune mode for commit/push arguments. |
 
 ## Security model
@@ -257,11 +300,15 @@ Like mirror mode, prune rejects contradictory arguments: `paths`, `message`, `br
 - The tool runs git in the host process **by design** — that is what escapes the pipe restriction. Treat the
   allowlist as a privilege boundary: an agent can push any content to an allowlisted repository.
 - Only `git add -- <paths>`, `git commit -F - -- <paths>`, `git push <remote> <branch>` and — in mirror mode —
-  `git push <remote> --all` / `--tags` are executed. Prune mode only runs `fetch --prune` plus read-only
-  checks (`show-ref`, `rev-parse`, `merge-base`, `cherry`, `diff`, `rev-list`). No force push, no remote
-  rewriting, no arbitrary shell.
+  `git push <remote> --all` / `--tags` are executed by `repo_push`. Prune mode only runs `fetch --prune` plus
+  read-only checks (`show-ref`, `rev-parse`, `merge-base`, `cherry`, `diff`, `rev-list`). `repo_sync` only runs the
+  fixed transport actions above. No force push, no remote rewriting, no arbitrary shell.
+- `repo_sync` allows transport (clone/fetch/pull/...) without the commit/push allowlist, but **never** grants
+  commit/push. Repositories outside the whitelist are untrusted: repo hooks/local-config commands are blocked and
+  executable config keys are refused. Whitelisted repos are trusted by default. Destinations of `clone`/`archive`
+  must stay inside the session workspace.
 - Remote names are a second allowlist: `remote` must be one of `remotes`, and every name must match
-  `^[A-Za-z0-9._-]+$`, so a call cannot smuggle extra git options through the remote argument.
+  `^(?!-)[A-Za-z0-9._-]+$`, so a call cannot smuggle extra git options through the remote argument.
 - Credentials are the current user's (`~/.ssh` or a credential helper); the agent key should be passphrase-less,
   since the host cannot prompt interactively.
 
