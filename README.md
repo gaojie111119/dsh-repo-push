@@ -269,12 +269,14 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
   omitted), avoiding extra objects from an all-refs clone; later fetches update that branch unless another `branch`
   is passed. Optional `sshKey` names a private key
   file (absolute or relative to the session workspace, must exist) and is applied through
-  `-c core.sshCommand=<ssh> -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes` to every transport action
+  `-c core.sshCommand=ssh -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes` to every transport action
   (clone/fetch/pull/ls-remote/remote/submodule/archive/lfs). It accepts only a key path, never a full ssh command;
   the key path is not written into the cloned repository's local config.
 - **Idempotent clone and Windows ssh fallback**: if `dest` is already a git repository, clone is skipped and returns
-  `action: "exists"` with the HEAD summary. On Windows, host git uses native OpenSSH (`GIT_SSH` without arguments,
-  `GIT_SSH_VARIANT=ssh`, clearing `GIT_SSH_COMMAND` which would override it); an ssh pipe / `ssh variant 'simple'`
+  `action: "exists"` with the HEAD summary. On Windows, host git uses native OpenSSH (`gitEnv()` prepends the native
+  OpenSSH directory to `PATH`, sets `GIT_SSH` / `GIT_SSH_VARIANT=ssh`, and clears `GIT_SSH_COMMAND` which would
+  override it; `safeGitArgs()` uses `core.sshCommand=ssh` without an absolute path to avoid a Git for Windows
+  partial-clone disconnect); an ssh pipe / `ssh variant 'simple'`
   failure retries once with native OpenSSH; a `mkstemp` known_hosts warning with exit code 0 is not a failure; when
   `git` is not on PATH, client-bundled git executables are probed (Fork → GitHub Desktop → standard locations,
   never installed).

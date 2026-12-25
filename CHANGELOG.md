@@ -12,6 +12,15 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
   default branch when omitted) is fetched; combined with `branch` and `partial`, this avoids downloading objects
   from every remote branch/tag when only a pinned branch/tag is needed.
 
+## [0.5.6] — 2026-12-25
+
+### Fixed
+
+- Do not put an absolute Windows path in `-c core.sshCommand`: Git for Windows partial clones
+  (`--filter=blob:none`) could disconnect near the end of transfer when `core.sshCommand` contained a path.
+  `gitEnv()` now puts the native OpenSSH directory first on `PATH` and sets `GIT_SSH` as fallback, while
+  `safeGitArgs()` uses `core.sshCommand=ssh` (and `ssh -i ...` when `sshKey` is given).
+
 ## [0.5.4] — 2026-12-25
 
 ### Fixed

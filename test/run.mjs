@@ -707,6 +707,9 @@ test('resolveSshKey / safeGitArgs: 显式私钥校验与 ssh 配置拼装', () =
     assert.equal(defaultSshIncludesKey(safeGitArgs(key), key), true)
     assert.equal(defaultSshIncludesKey(safeGitArgs(), key), false)
     assert.match(sshCommandWithKey(key), /-o IdentitiesOnly=yes -o BatchMode=yes$/)
+    const sshArg = safeGitArgs().find((arg) => String(arg).startsWith('core.sshCommand='))
+    assert.equal(sshArg, 'core.sshCommand=ssh')
+    assert.match(sshCommandWithKey(key), /^ssh -i /)
     assert.equal(resolveSshKey('id key.pem', { agent: { session: { header: { cwd: dir } } } }), key)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
