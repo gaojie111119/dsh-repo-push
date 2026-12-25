@@ -4,6 +4,19 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] — 2026-12-25
+
+### Added
+
+- `repo_sync` clone `partial: true`: `--filter=blob:none --no-checkout` partial clone; verifies the remote applied
+  the filter and returns developer-readable `filter-unsupported` (with server capability guidance) or cleans up
+  when unsupported.
+- New `repo_sync` action `hydrate` with `pathsFile`: fetches only the missing blobs for the listed repo-relative
+  paths at a commit/ref via host-side git promisor on-demand fetch; returns `hydrate-unsupported` for non-partial
+  repositories and `filter-unsupported` / `hydrate-failed` with actionable detail on server or fetch failures.
+- Documented remote server requirements (GitLab/GitHub/self-hosted: `uploadpack.allowFilter` + promisor object
+  fetch; `upload-archive`, Git LFS, submodule access).
+
 ## [0.5.2] — 2026-12-23
 
 ### Added

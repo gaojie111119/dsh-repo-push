@@ -763,6 +763,70 @@ test('runTransport clone: 安全配置前缀、目标在工作区内、非白名
   assert.deepEqual(cloneCall.args.slice(-3), ['--', 'https://example.com/team/repoA.git', path.join(transportWorkspace, 'repoA')])
 })
 
+test('runTransport clone: partial 走 blob:none + no-checkout，并校验服务端已生效', async () => {
+  const config = transportConfig()
+  const { calls, run } = fakeGit({
+    match(repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes(' clone ')) return { code: 0, stdout: '', stderr: 'Cloning into repoA...' }
+      if (cmd.includes('config --get remote.origin.promisor')) return { code: 0, stdout: 'true\n', stderr: '' }
+      if (cmd.includes('config --get remote.origin.partialclonefilter')) return { code: 0, stdout: 'blob:none\n', stderr: '' }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'main\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport({
+    action: 'clone',
+    source: 'ssh://git@example.com/team/repoA.git',
+    dest: 'repoA',
+    branch: 'snk',
+    partial: true,
+  }, transportExec, config, {}, { runGit: run })
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'cloned')
+  assert.match(result.detail, /部分克隆/)
+  const cloneCall = calls.find((call) => call.args.includes('clone'))
+  assert.ok(cloneCall.args.includes('--filter=blob:none'))
+  assert.ok(cloneCall.args.includes('--no-checkout'))
+  assert.ok(cloneCall.args.includes('--branch'))
+  assert.ok(cloneCall.args.includes('snk'))
+})
+
+test('runTransport clone: 远端不支持 partial 时返回可理解的 filter-unsupported', async () => {
+  const config = transportConfig()
+  const warned = fakeGit({
+    match(repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes(' clone ')) {
+        return { code: 0, stdout: '', stderr: 'warning: filtering not recognized by server, ignoring\nCloning into x...\n' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport({
+    action: 'clone', source: 'https://example.com/x.git', dest: 'repoPartialWarn', partial: true,
+  }, transportExec, config, {}, { runGit: warned.run })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'filter-unsupported')
+  assert.match(result.detail, /部分克隆/)
+  assert.match(result.detail, /GitLab\/GitHub/)
+  assert.match(result.detail, /uploadpack\.allowFilter/)
+
+  const notApplied = fakeGit({
+    match(repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes(' clone ')) return { code: 0, stdout: '', stderr: 'Cloning into x...' }
+      if (cmd.includes('config --get remote.origin.promisor')) return { code: 0, stdout: 'false\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result2 = await runTransport({
+    action: 'clone', source: 'https://example.com/x.git', dest: 'repoPartialNotApplied', partial: true,
+  }, transportExec, config, {}, { runGit: notApplied.run })
+  assert.equal(result2.ok, false)
+  assert.equal(result2.code, 'filter-unsupported')
+})
+
 test('runTransport clone: 白名单内目标标记受信；越界目标/非空目录/非法源拒绝', async () => {
   const whitelistedDest = path.join(realTmp, 'dsh-repo-push-trusted', 'cloneB')
   const workspace = { agent: { session: { header: { cwd: path.join(realTmp, 'dsh-repo-push-trusted') } } } }
@@ -1105,12 +1169,108 @@ test('runTransport ls-remote / archive / submodule / lfs 命令与权限', async
   assert.equal(r5.action, 'lfs-pushed')
 })
 
+test('runTransport hydrate: 只补齐 pathsFile 中缺失 blob，服务端不支持时给出可理解信息', async () => {
+  fs.mkdirSync(transportWorkspace, { recursive: true })
+  const pathsFile = path.join(transportWorkspace, 'hydrate-paths.txt')
+  fs.writeFileSync(pathsFile, 'src/A.java\nassets/x.prefab\n', 'utf8')
+  const repoPath = path.join(transportWorkspace, 'repoA')
+  const commit = 'a'.repeat(40)
+  const b1 = 'b'.repeat(40)
+  const b2 = 'c'.repeat(40)
+  const config = transportConfig()
+  let batchCheck = 0
+  const responses = {
+    match(repo, args, options) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoPath}\n`, stderr: '' }
+      if (cmd.includes('rev-parse --absolute-git-dir')) return { code: 0, stdout: path.join(repoPath, '.git'), stderr: '' }
+      if (cmd.includes(`rev-parse --verify ${commit}^{commit}`)) return { code: 0, stdout: `${commit}\n`, stderr: '' }
+      if (cmd.includes(`ls-tree -r -z --full-tree ${commit}`)) {
+        return {
+          code: 0,
+          stdout: `100644 blob ${b1}\tsrc/A.java\0` + `100644 blob ${b2}\tassets/x.prefab\0` + `100644 blob ${'d'.repeat(40)}\tother.txt\0`,
+          stderr: '',
+        }
+      }
+      if (cmd.includes('cat-file --batch-check')) {
+        batchCheck += 1
+        if (options?.extraEnv?.GIT_NO_LAZY_FETCH === '1' && batchCheck === 1) {
+          return { code: 0, stdout: `${b1} missing\n${b2} missing\n`, stderr: '' }
+        }
+        return { code: 0, stdout: `${b1} blob 12\n${b2} blob 5\n`, stderr: '' }
+      }
+      if (cmd.includes('config --get remote.origin.promisor')) return { code: 0, stdout: 'true\n', stderr: '' }
+      if (cmd.includes('cat-file --batch')) return { code: 0, stdout: '', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  }
+  const fake = fakeGit(responses)
+  const result = await runTransport({
+    action: 'hydrate', repo: '.', branch: commit, pathsFile: 'hydrate-paths.txt',
+  }, transportExec, config, {}, { runGit: fake.run })
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'hydrated')
+  assert.match(result.detail, /已补齐 2 个缺失 blob/)
+  const lsCall = fake.calls.find((call) => call.args.includes('ls-tree'))
+  assert.equal(lsCall.options.outputLimit >= 16 * 1024 * 1024, true)
+  const lazyCall = fake.calls.find((call) => call.args.includes('cat-file') && call.args.includes('--batch'))
+  assert.equal(lazyCall.options.extraEnv.GIT_NO_LAZY_FETCH, undefined)
+  assert.equal(lazyCall.options.input, `${b1}\n${b2}\n`)
+
+  // 服务端不支持 promisor/按需补齐
+  batchCheck = 0
+  const unsupported = fakeGit({
+    match(repo, args, options) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoPath}\n`, stderr: '' }
+      if (cmd.includes('rev-parse --absolute-git-dir')) return { code: 0, stdout: path.join(repoPath, '.git'), stderr: '' }
+      if (cmd.includes(`rev-parse --verify ${commit}^{commit}`)) return { code: 0, stdout: `${commit}\n`, stderr: '' }
+      if (cmd.includes('ls-tree')) return { code: 0, stdout: `100644 blob ${b1}\tsrc/A.java\0`, stderr: '' }
+      if (cmd.includes('cat-file --batch-check')) {
+        batchCheck += 1
+        return { code: 0, stdout: `${b1} missing\n`, stderr: '' }
+      }
+      if (cmd.includes('config --get remote.origin.promisor')) return { code: 0, stdout: 'true\n', stderr: '' }
+      if (cmd.includes('cat-file --batch')) {
+        return { code: 1, stdout: '', stderr: 'fatal: Server does not allow request for unadvertised object\n' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result2 = await runTransport({
+    action: 'hydrate', repo: '.', branch: commit, pathsFile: 'hydrate-paths.txt',
+  }, transportExec, config, {}, { runGit: unsupported.run })
+  assert.equal(result2.ok, false)
+  assert.equal(result2.code, 'filter-unsupported')
+  assert.match(result2.detail, /远端服务器需支持 Git 部分克隆/)
+
+  // 非部分克隆仓库无法 hydrate
+  const noPromisor = fakeGit({
+    match(repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes('rev-parse --show-toplevel')) return { code: 0, stdout: `${repoPath}\n`, stderr: '' }
+      if (cmd.includes('rev-parse --absolute-git-dir')) return { code: 0, stdout: path.join(repoPath, '.git'), stderr: '' }
+      if (cmd.includes(`rev-parse --verify ${commit}^{commit}`)) return { code: 0, stdout: `${commit}\n`, stderr: '' }
+      if (cmd.includes('ls-tree')) return { code: 0, stdout: `100644 blob ${b1}\tsrc/A.java\0`, stderr: '' }
+      if (cmd.includes('cat-file --batch-check')) return { code: 0, stdout: `${b1} missing\n`, stderr: '' }
+      if (cmd.includes('config --get remote.origin.promisor')) return { code: 1, stdout: '', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result3 = await runTransport({
+    action: 'hydrate', repo: '.', branch: commit, pathsFile: 'hydrate-paths.txt',
+  }, transportExec, config, {}, { runGit: noPromisor.run })
+  assert.equal(result3.ok, false)
+  assert.equal(result3.code, 'hydrate-unsupported')
+  fs.rmSync(pathsFile, { force: true })
+})
+
 test('repo_sync: 已注册且 schema 精简；配置错误不跑 git', async () => {
   const tools = captureTools({ remote: 'github' })
   const sync = tools.get('repo_sync')
   assert.ok(sync)
   assert.ok(sync.description.length < 100)
-  assert.deepEqual(Object.keys(sync.parameters.properties), ['action', 'repo', 'source', 'dest', 'remote', 'branch', 'prune', 'sshKey'])
+  assert.deepEqual(Object.keys(sync.parameters.properties), ['action', 'repo', 'source', 'dest', 'remote', 'branch', 'prune', 'sshKey', 'partial', 'pathsFile'])
   assert.ok(Array.isArray(sync.parameters.properties.action.enum))
   const result = await sync.execute({ action: 'ls-remote', source: 'https://example.com/a.git' }, transportExec)
   assert.equal(result.ok, false)

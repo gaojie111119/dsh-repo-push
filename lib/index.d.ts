@@ -119,7 +119,7 @@ export interface RepoPushResult {
 
 /** Arguments accepted by the `repo_sync` transport tool. */
 export interface RepoSyncArgs {
-  /** Transport action: clone, fetch, pull, ls-remote, remote-update, remote-prune, submodule-update, archive, lfs-fetch, lfs-pull or lfs-push. */
+  /** Transport action: clone, fetch, pull, hydrate, ls-remote, remote-update, remote-prune, submodule-update, archive, lfs-fetch, lfs-pull or lfs-push. */
   action?: string
   /** Local repository path (absolute or relative to the session workspace). */
   repo?: string
@@ -129,12 +129,16 @@ export interface RepoSyncArgs {
   dest?: string
   /** Remote name; must appear in `remotes`. */
   remote?: string
-  /** Branch or ref name. */
+  /** Branch or ref name (commit/ref for hydrate). */
   branch?: string
   /** Prune deleted remote refs for fetch / remote actions. */
   prune?: boolean
   /** Path to an SSH private key file for network actions (optional). */
   sshKey?: string
+  /** Clone as a partial clone (`--filter=blob:none --no-checkout`); requires remote server support. */
+  partial?: boolean
+  /** Hydrate path list file (inside the session workspace, one repo-relative path per line). */
+  pathsFile?: string
 }
 
 /** Result payload of one `repo_sync` call. */

@@ -248,6 +248,8 @@ Like mirror mode, prune rejects contradictory arguments: `paths`, `message`, `br
 ```
 repo_sync({ action: "clone", source: "<url or local path>", dest: "repoA", branch: "main" })
 repo_sync({ action: "clone", source: "<ssh url>", dest: "repoA", branch: "ReleaseX", sshKey: "C:/keys/id_rsa" })
+repo_sync({ action: "clone", source: "<url>", dest: "cache/repo.git", branch: "snk", partial: true, sshKey: "C:/keys/id_rsa" })
+repo_sync({ action: "hydrate", repo: "cache/repo.git", branch: "<commit>", pathsFile: "paths.txt" })
 repo_sync({ action: "fetch", repo: "repoA", remote: "origin", prune: true })
 repo_sync({ action: "pull", repo: "repoA", branch: "main" })
 repo_sync({ action: "ls-remote", source: "<url or path>" })
@@ -272,6 +274,21 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
   failure retries once with native OpenSSH; a `mkstemp` known_hosts warning with exit code 0 is not a failure; when
   `git` is not on PATH, client-bundled git executables are probed (Fork → GitHub Desktop → standard locations,
   never installed).
+- **Partial clone and on-demand hydration (`partial` / `hydrate`)**: cloning with `partial: true` runs
+  `--filter=blob:none --no-checkout` (commit/tree objects only, no blobs, no worktree). After cloning the tool
+  verifies `remote.origin.promisor=true` and `remote.origin.partialclonefilter=blob:none`; if the remote ignored
+  the filter the destination is cleaned up and `filter-unsupported` is returned. `hydrate` reads `pathsFile`
+  (inside the session workspace, one repo-relative path per line, max 8MB), resolves those paths at the
+  `branch` commit/ref, and fetches only the locally missing blobs via host-side git on-demand fetch (unlisted
+  blobs such as large assets stay absent). Non-partial repositories return `hydrate-unsupported`; remotes that
+  cannot serve on-demand promisor objects or still leave blobs missing return `filter-unsupported` with
+  actionable guidance.
+- **Remote server requirements**: `partial` / `hydrate` depend on Git partial-clone support on the server:
+  `uploadpack.allowFilter` (filter capability) plus on-demand fetch of missing promisor objects. GitLab,
+  GitHub and self-hosted Git servers need a supporting version with the feature enabled. When unsupported, the
+  tool returns developer-readable `filter-unsupported` / `hydrate-unsupported` details (upgrade/enable the
+  server, or re-clone fully without `partial`). `archive` requires `upload-archive`; `lfs-*` requires Git LFS on
+  both ends; `submodule-update` requires access to each submodule URL.
 - **Commit/push allowlist is unchanged**: a cloned or fetched non-whitelisted repository can never commit or push
   through `repo_push`. Clone responses include `trusted: false` when the destination is outside `repos`/`patterns`.
 - **Untrusted repositories**: repositories outside `repos`/`patterns`/`trustedRepos` are treated as untrusted
@@ -304,6 +321,9 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
 | `base-not-found` | prune cannot find `<remote>/<base>`; check `base` (default `main`) or fetch first. |
 | `branch-not-merged` | prune found the remote branch gone, but the current branch's commits/content are not on base. Do not remove the worktree; check the MR. |
 | `untrusted-config` | A non-whitelisted repository's local config or `.gitmodules` contains an executable entry; add it to `repos`/`trustedRepos` or remove the entry. |
+| `filter-unsupported` | Remote server lacks partial-clone filter or on-demand missing-blob fetch support (enable `uploadpack.allowFilter` and promisor fetch on GitLab/GitHub/self-hosted servers); upgrade/enable it, or re-clone fully without `partial`. |
+| `hydrate-unsupported` | `hydrate` target is not a partial clone (`remote.origin.promisor` not set); re-clone with `partial: true` or restore a complete object store. |
+| `hydrate-failed` | Fetching missing blobs failed for a non-auth/network/server-capability reason; inspect `detail` / `output`. |
 | `aborted` | The tool call was cancelled while waiting on a transport job. |
 | `running` | Not a failure: `repo_sync` promoted a long transfer to a job; read progress with `job_output` using `jobId`. |
 | `invalid-args` / `invalid-config` | Call or plugin configuration is wrong; nothing was executed. Mirror mode also rejects commit/branch arguments here, as does prune mode for commit/push arguments. |
@@ -322,6 +342,9 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
   must stay inside the session workspace.
 - `sshKey` is only used as the `ssh -i` key file path (must exist and be a regular file; quotes/control characters
   are rejected) with `IdentitiesOnly=yes` and `BatchMode=yes`; it cannot inject arbitrary ssh commands.
+- `hydrate` only reads `pathsFile` inside the session workspace (rejects escapes/absolute paths/NUL, bounds size
+  and repo-relative paths) and only fetches the missing blobs referenced by that list through the repository's
+  configured promisor remote; no arbitrary blob fetch or shell.
 - Remote names are a second allowlist: `remote` must be one of `remotes`, and every name must match
   `^(?!-)[A-Za-z0-9._-]+$`, so a call cannot smuggle extra git options through the remote argument.
 - Credentials are the current user's (`~/.ssh` or a credential helper); the agent key should be passphrase-less,
