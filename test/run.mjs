@@ -827,6 +827,39 @@ test('runTransport clone: 远端不支持 partial 时返回可理解的 filter-u
   assert.equal(result2.code, 'filter-unsupported')
 })
 
+test('runTransport clone: partial 传输中断返回 partial-clone-failed 并清理半成品', async () => {
+  const config = transportConfig()
+  const destName = 'repoPartialBroken'
+  const destPath = path.join(transportWorkspace, destName)
+  const fake = fakeGit({
+    match(repo, args) {
+      if (args.join(' ').includes(' clone ')) {
+        fs.mkdirSync(destPath, { recursive: true })
+        fs.writeFileSync(path.join(destPath, 'partial.tmp'), 'x')
+        return {
+          code: 128,
+          stdout: '',
+          stderr: 'Receiving objects:  98% (77348/78926), 6.07 MiB | 2.95 MiB/s\n'
+            + 'remote: Total 78926 (delta 364), reused 843 (delta 276), pack-reused 77922\n'
+            + 'fetch-pack: unexpected disconnect while reading sideband packet\n'
+            + 'fatal: early EOF\nfatal: fetch-pack: invalid index-pack output\n',
+        }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport({
+    action: 'clone', source: 'ssh://git@example.com:8014/team/repoX.git', dest: destName, partial: true,
+  }, transportExec, config, {}, { runGit: fake.run })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'partial-clone-failed')
+  assert.match(result.detail, /部分克隆传输中断/)
+  assert.match(result.detail, /GitLab\/GitHub/)
+  assert.match(result.detail, /去掉 partial/)
+  assert.match(result.detail, /unexpected disconnect/)
+  assert.equal(fs.existsSync(destPath), false)
+})
+
 test('runTransport clone: 白名单内目标标记受信；越界目标/非空目录/非法源拒绝', async () => {
   const whitelistedDest = path.join(realTmp, 'dsh-repo-push-trusted', 'cloneB')
   const workspace = { agent: { session: { header: { cwd: path.join(realTmp, 'dsh-repo-push-trusted') } } } }

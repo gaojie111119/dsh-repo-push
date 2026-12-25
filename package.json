@@ -1,6 +1,6 @@
 {
   "name": "dsh-repo-push",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "Let DSH agents commit/push whitelisted git repositories and run git transport (clone/fetch/pull/...) from the host process — works inside the Windows workspace-write sandbox",
   "type": "module",
   "main": "lib/index.js",

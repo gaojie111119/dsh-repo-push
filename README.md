@@ -283,6 +283,9 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
   blobs such as large assets stay absent). Non-partial repositories return `hydrate-unsupported`; remotes that
   cannot serve on-demand promisor objects or still leave blobs missing return `filter-unsupported` with
   actionable guidance.
+- If a partial clone fails mid-transfer (e.g. remote sideband disconnect / early EOF from an older server that
+  advertises `filter` but drops the filtered pack), the half-created destination is cleaned up and
+  `partial-clone-failed` is returned with server-side guidance and the option to retry without `partial`.
 - **Remote server requirements**: `partial` / `hydrate` depend on Git partial-clone support on the server:
   `uploadpack.allowFilter` (filter capability) plus on-demand fetch of missing promisor objects. GitLab,
   GitHub and self-hosted Git servers need a supporting version with the feature enabled. When unsupported, the
@@ -322,6 +325,7 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
 | `branch-not-merged` | prune found the remote branch gone, but the current branch's commits/content are not on base. Do not remove the worktree; check the MR. |
 | `untrusted-config` | A non-whitelisted repository's local config or `.gitmodules` contains an executable entry; add it to `repos`/`trustedRepos` or remove the entry. |
 | `filter-unsupported` | Remote server lacks partial-clone filter or on-demand missing-blob fetch support (enable `uploadpack.allowFilter` and promisor fetch on GitLab/GitHub/self-hosted servers); upgrade/enable it, or re-clone fully without `partial`. |
+| `partial-clone-failed` | Partial clone started but the filtered transfer failed (e.g. sideband disconnect / early EOF on an older GitLab/GitHub/self-hosted server); check server Git version and `uploadpack.allowFilter`, or re-clone without `partial`. |
 | `hydrate-unsupported` | `hydrate` target is not a partial clone (`remote.origin.promisor` not set); re-clone with `partial: true` or restore a complete object store. |
 | `hydrate-failed` | Fetching missing blobs failed for a non-auth/network/server-capability reason; inspect `detail` / `output`. |
 | `aborted` | The tool call was cancelled while waiting on a transport job. |
