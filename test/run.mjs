@@ -792,6 +792,38 @@ test('runTransport clone: partial 走 blob:none + no-checkout，并校验服务�
   assert.ok(cloneCall.args.includes('snk'))
 })
 
+test('runTransport clone: singleBranch 传 --single-branch（可配 branch/partial）', async () => {
+  const config = transportConfig()
+  const { calls, run } = fakeGit({
+    match(repo, args) {
+      const cmd = args.join(' ')
+      if (cmd.includes(' clone ')) return { code: 0, stdout: '', stderr: 'Cloning into repoA...' }
+      if (cmd.includes('config --get remote.origin.promisor')) return { code: 0, stdout: 'true\n', stderr: '' }
+      if (cmd.includes('config --get remote.origin.partialclonefilter')) return { code: 0, stdout: 'blob:none\n', stderr: '' }
+      if (cmd.includes('rev-parse --abbrev-ref HEAD')) return { code: 0, stdout: 'ReleaseX\n', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  })
+  const result = await runTransport({
+    action: 'clone',
+    source: 'ssh://git@example.com/team/repoA.git',
+    dest: 'repoSingle',
+    branch: 'ReleaseX',
+    singleBranch: true,
+    partial: true,
+  }, transportExec, config, {}, { runGit: run })
+  assert.equal(result.ok, true)
+  const cloneCall = calls.find((call) => call.args.includes('clone'))
+  assert.ok(cloneCall.args.includes('--single-branch'))
+  assert.ok(cloneCall.args.includes('--branch'))
+  assert.ok(cloneCall.args.includes('ReleaseX'))
+  assert.ok(cloneCall.args.includes('--filter=blob:none'))
+  await assert.rejects(
+    () => runTransport({ action: 'clone', source: 'https://example.com/x.git', dest: 'x', singleBranch: 'yes' }, transportExec, config, {}, { runGit: run }),
+    /singleBranch 必须是布尔值/,
+  )
+})
+
 test('runTransport clone: 远端不支持 partial 时返回可理解的 filter-unsupported', async () => {
   const config = transportConfig()
   const warned = fakeGit({
@@ -1303,7 +1335,7 @@ test('repo_sync: 已注册且 schema 精简；配置错误不跑 git', async () 
   const sync = tools.get('repo_sync')
   assert.ok(sync)
   assert.ok(sync.description.length < 100)
-  assert.deepEqual(Object.keys(sync.parameters.properties), ['action', 'repo', 'source', 'dest', 'remote', 'branch', 'prune', 'sshKey', 'partial', 'pathsFile'])
+  assert.deepEqual(Object.keys(sync.parameters.properties), ['action', 'repo', 'source', 'dest', 'remote', 'branch', 'prune', 'sshKey', 'partial', 'singleBranch', 'pathsFile'])
   assert.ok(Array.isArray(sync.parameters.properties.action.enum))
   const result = await sync.execute({ action: 'ls-remote', source: 'https://example.com/a.git' }, transportExec)
   assert.equal(result.ok, false)

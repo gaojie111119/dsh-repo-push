@@ -4,6 +4,23 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] — 2026-12-25
+
+### Added
+
+- `repo_sync` clone `singleBranch: true`: adds `--single-branch` so only the history of `branch` (or the remote
+  default branch when omitted) is fetched; combined with `branch` and `partial`, this avoids downloading objects
+  from every remote branch/tag when only a pinned branch/tag is needed.
+
+## [0.5.4] — 2026-12-25
+
+### Fixed
+
+- Partial clone failures caused by remote sideband disconnects (for example an older GitLab/Git server that
+  advertises `filter` but drops the filtered pack near completion) now return `code: "partial-clone-failed"`
+  with an actionable detail naming the server-side requirement (`uploadpack.allowFilter` / server Git version)
+  and the option to retry without `partial`; the half-created destination directory is cleaned up.
+
 ## [0.5.3] — 2026-12-25
 
 ### Added
@@ -144,11 +161,3 @@ All notable changes to `dsh-repo-push` are recorded here. The format follows
 
 - Initial implementation: whitelisted repository roots, explicit-path commits and a
   host-process push that works under the Windows `workspace-write` sandbox.
-## [0.5.4] — 2026-12-25
-
-### Fixed
-
-- Partial clone failures caused by remote sideband disconnects (for example an older GitLab/Git server that
-  advertises `filter` but drops the filtered pack near completion) now return `code: "partial-clone-failed"`
-  with an actionable detail naming the server-side requirement (`uploadpack.allowFilter` / server Git version)
-  and the option to retry without `partial`; the half-created destination directory is cleaned up.

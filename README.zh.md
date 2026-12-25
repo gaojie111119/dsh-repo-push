@@ -233,6 +233,7 @@ repo_push({ repo: "<工作树路径>", prune: true, base: "release/1.0" })   # �
 repo_sync({ action: "clone", source: "<URL 或本地路径>", dest: "repoA", branch: "main" })
 repo_sync({ action: "clone", source: "<ssh URL>", dest: "repoA", branch: "ReleaseX", sshKey: "C:/keys/id_rsa" })
 repo_sync({ action: "clone", source: "<URL>", dest: "cache/repo.git", branch: "snk", partial: true, sshKey: "C:/keys/id_rsa" })
+repo_sync({ action: "clone", source: "<URL>", dest: "cache/repo.git", branch: "ReleaseX", singleBranch: true, partial: true })
 repo_sync({ action: "hydrate", repo: "cache/repo.git", branch: "<commit>", pathsFile: "paths.txt" })
 repo_sync({ action: "fetch", repo: "repoA", remote: "origin", prune: true })
 repo_sync({ action: "pull", repo: "repoA", branch: "main" })
@@ -245,7 +246,7 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
 ```
 
 - **clone 源地址不设白名单**，但仍拒绝会在本地执行命令的 `ext::` / `fd::` 协议；`dest` 必须在会话工作区内，已存在的非空目录（非 git 仓库）会被拒绝。
-- **显式指定分支与 SSH 私钥**：`branch` 会作为 `clone --branch` 检出指定分支；可选 `sshKey` 指定私钥文件路径（绝对路径或相对会话工作区，必须真实存在），通过 `-c core.sshCommand=<ssh> -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes` 传给所有传输动作（clone/fetch/pull/ls-remote/remote/submodule/archive/lfs）。该参数只接受密钥路径、不接受完整 ssh 命令；新 clone 的仓库不会把密钥路径写入本地配置。
+- **显式指定分支与 SSH 私钥**：`branch` 会作为 `clone --branch` 检出指定分支；`singleBranch: true` 另加 `--single-branch`，只拉取该分支/标签的历史（省略 `branch` 时只拉远端默认分支），避免全 refs clone 的额外对象；后续 `fetch` 默认只更新该分支，需要其它分支时显式传 `branch`。可选 `sshKey` 指定私钥文件路径（绝对路径或相对会话工作区，必须真实存在），通过 `-c core.sshCommand=<ssh> -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes` 传给所有传输动作（clone/fetch/pull/ls-remote/remote/submodule/archive/lfs）。该参数只接受密钥路径、不接受完整 ssh 命令；新 clone 的仓库不会把密钥路径写入本地配置。
 - **幂等 clone 与 Windows ssh 兜底**：`dest` 已是 git 仓库时跳过 clone，返回 `action: "exists"` 与 HEAD 摘要；Windows 上统一用原生 OpenSSH（`GIT_SSH` 不带参数、`GIT_SSH_VARIANT=ssh`，清掉会压过它的 `GIT_SSH_COMMAND`），遇到 ssh 管道 / `ssh variant 'simple'` 失败只切原生 OpenSSH 重试一次；退出码 0 的 `mkstemp` known_hosts 告警不算失败；`git` 不在 PATH 时按 Fork → GitHub Desktop → 常规安装位置探测客户端自带 git（只认不装）。
 - **部分克隆与按需补齐（`partial` / `hydrate`）**：`clone` 传 `partial: true` 时执行 `--filter=blob:none --no-checkout`，只取 commit/tree 对象、不下载文件 blob、不检出工作树；clone 后会校验 `remote.origin.promisor=true` 与 `remote.origin.partialclonefilter=blob:none`，若远端服务器不支持（忽略 filter）会清理目标目录并返回 `filter-unsupported`。`hydrate` 读取 `pathsFile`（工作区内、每行一个仓库内相对路径，上限 8MB），按 `branch` 指定的 commit/ref 找到这些路径的 blob，只对本地缺失的 blob 通过宿主侧 git 按需拉取（不补齐资产等未列出的 blob）；仓库不是部分克隆返回 `hydrate-unsupported`，远端不支持按需拉取或仍缺对象返回 `filter-unsupported` 并说明所需服务端能力。
 - 部分克隆中途失败（如远端在过滤 pack 传输后段断开连接 / early EOF，常见于声明支持 `filter` 但服务端 Git 版本较旧或实现异常）时会清理半成品目标目录并返回 `partial-clone-failed`，说明服务端需检查的版本/`uploadpack.allowFilter` 配置以及可去掉 `partial` 重新完整克隆。

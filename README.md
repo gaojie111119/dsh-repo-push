@@ -249,6 +249,7 @@ Like mirror mode, prune rejects contradictory arguments: `paths`, `message`, `br
 repo_sync({ action: "clone", source: "<url or local path>", dest: "repoA", branch: "main" })
 repo_sync({ action: "clone", source: "<ssh url>", dest: "repoA", branch: "ReleaseX", sshKey: "C:/keys/id_rsa" })
 repo_sync({ action: "clone", source: "<url>", dest: "cache/repo.git", branch: "snk", partial: true, sshKey: "C:/keys/id_rsa" })
+repo_sync({ action: "clone", source: "<url>", dest: "cache/repo.git", branch: "ReleaseX", singleBranch: true, partial: true })
 repo_sync({ action: "hydrate", repo: "cache/repo.git", branch: "<commit>", pathsFile: "paths.txt" })
 repo_sync({ action: "fetch", repo: "repoA", remote: "origin", prune: true })
 repo_sync({ action: "pull", repo: "repoA", branch: "main" })
@@ -263,7 +264,10 @@ repo_sync({ action: "lfs-fetch" | "lfs-pull" | "lfs-push", repo: "repoA" })
 - **Clone source is not allowlisted**; `ext::` / `fd::` protocols are still rejected because they execute local
   commands. `dest` must stay inside the session workspace; a non-empty directory that is not a git repository is
   rejected.
-- **Explicit branch and SSH key**: `branch` is passed as `clone --branch`; optional `sshKey` names a private key
+- **Explicit branch and SSH key**: `branch` is passed as `clone --branch`; `singleBranch: true` adds
+  `--single-branch` so only that branch/tag history is fetched (or only the remote default branch when `branch` is
+  omitted), avoiding extra objects from an all-refs clone; later fetches update that branch unless another `branch`
+  is passed. Optional `sshKey` names a private key
   file (absolute or relative to the session workspace, must exist) and is applied through
   `-c core.sshCommand=<ssh> -i "<key>" -o IdentitiesOnly=yes -o BatchMode=yes` to every transport action
   (clone/fetch/pull/ls-remote/remote/submodule/archive/lfs). It accepts only a key path, never a full ssh command;
